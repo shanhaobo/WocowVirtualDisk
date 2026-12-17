@@ -287,8 +287,12 @@ export class DiskManager {
     }
 
     const meta = this.store.getDiskMeta(options.path)
-    const driveLetter = options.noDriveLetter ? undefined : (options.driveLetter ?? meta.preferredDriveLetter)
-    const mountPath = options.mountPath ?? meta.preferredMountPath
+    const driveLetter = options.noDriveLetter
+      ? undefined
+      : options.driveLetter !== undefined
+        ? (options.driveLetter || undefined)
+        : meta.preferredDriveLetter
+    const mountPath = options.mountPath !== undefined ? (options.mountPath || undefined) : meta.preferredMountPath
 
     await this.helper.invoke(
       'mountDisk',

@@ -77,6 +77,21 @@ function showMainWindow(): void {
   mainWindow.focus()
 }
 
+async function quitApp(): Promise<void> {
+  if (isQuitting) return
+  isQuitting = true
+  try {
+    transferService?.cancel()
+    await diskManager?.stopAllSilentPreviews()
+  } catch {
+    // ignore
+  }
+  diskManager?.dispose()
+  indexDb?.close()
+  tray?.destroy()
+  app.quit()
+}
+
 function applyTheme(theme: AppConfig['theme']): void {
   nativeTheme.themeSource = theme
 }
@@ -116,9 +131,18 @@ function createWindow(): void {
   })
 
   mainWindow.on('close', event => {
-    if (!isQuitting && store.get().minimizeToTray) {
+    if (isQuitting) return
+    const behavior = store.get().closeBehavior ?? 'ask'
+    if (behavior === 'tray') {
       event.preventDefault()
       mainWindow?.hide()
+    } else if (behavior === 'exit') {
+      event.preventDefault()
+      void quitApp()
+    } else {
+      event.preventDefault()
+      showMainWindow()
+      sendToWindow('event:closeRequested', {})
     }
   })
 
@@ -411,6 +435,18 @@ function registerIpcHandlers(): void {
     return drives
   })
 
+  ipcMain.handle('app:resolveClose', async (_evt, action: 'tray' | 'exit', remember: boolean) => {
+    if (remember) {
+      store.patchConfig({ closeBehavior: action, minimizeToTray: action === 'tray' })
+      await broadcastSnapshot()
+    }
+    if (action === 'tray') {
+      mainWindow?.hide()
+    } else {
+      await quitApp()
+    }
+  })
+
   ipcMain.handle('transfer:start', async (_evt, options: TransferOptions) => {
     return transferService.start(options)
   })
@@ -492,13 +528,7 @@ app.whenReady().then(async () => {
       if (target) void shell.openPath(target)
     },
     onQuit: async () => {
-      isQuitting = true
-      transferService.cancel()
-      await diskManager.stopAllSilentPreviews()
-      diskManager.dispose()
-      indexDb.close()
-      tray?.destroy()
-      app.quit()
+      await quitApp()
     },
   })
 
@@ -507,13 +537,7 @@ app.whenReady().then(async () => {
 })
 
 app.on('window-all-closed', () => {
-  if (!store?.get().minimizeToTray) {
-    isQuitting = true
-    void diskManager?.stopAllSilentPreviews().finally(() => {
-      diskManager?.dispose()
-      indexDb?.close()
-      tray?.destroy()
-      app.quit()
-    })
+  if (store?.get().closeBehavior !== 'tray') {
+    void quitApp()
   }
 })

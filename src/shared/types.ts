@@ -2,6 +2,7 @@ export type DiskFormat = 'vhdx' | 'vhd' | 'iso'
 export type DiskSource = 'watched' | 'manual' | 'attached'
 export type VhdType = 'Dynamic' | 'Fixed' | 'Differencing' | 'ISO' | 'Unknown'
 export type ThemeMode = 'system' | 'light' | 'dark'
+export type CloseBehavior = 'ask' | 'tray' | 'exit'
 export type LanguageSetting = 'auto' | 'zh-CN' | 'en' | 'ja' | 'fr' | 'es'
 export type Locale = 'zh-CN' | 'en' | 'ja' | 'fr' | 'es'
 export type PreviewSourceMode = 'indexed' | 'live'
@@ -83,6 +84,7 @@ export interface AppConfig {
   theme: ThemeMode
   language: LanguageSetting
   minimizeToTray: boolean
+  closeBehavior: CloseBehavior
   startWithWindows: boolean
 }
 
@@ -285,6 +287,7 @@ export function createDefaultConfig(): AppConfig {
     theme: 'system',
     language: 'auto',
     minimizeToTray: true,
+    closeBehavior: 'ask',
     startWithWindows: false,
   }
 }

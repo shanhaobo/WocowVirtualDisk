@@ -61,6 +61,8 @@ export default function App() {
   const [renameInput, setRenameInput] = useState('')
   const [deleteTarget, setDeleteTarget] = useState<DiskEntry | null>(null)
   const [deletePhysicalFile, setDeletePhysicalFile] = useState(false)
+  const [showCloseConfirm, setShowCloseConfirm] = useState(false)
+  const [rememberCloseChoice, setRememberCloseChoice] = useState(false)
   const [editingNote, setEditingNote] = useState(false)
   const [noteDraft, setNoteDraft] = useState('')
   const [tagsDraft, setTagsDraft] = useState('')
@@ -157,11 +159,17 @@ export default function App() {
       setTransferRunning(p.status === 'running')
     })
 
+    const offCloseReq = window.wvd.onCloseRequested(() => {
+      setRememberCloseChoice(false)
+      setShowCloseConfirm(true)
+    })
+
     return () => {
       mounted = false
       offSnap()
       offIdx()
       offTransfer()
+      offCloseReq()
     }
   }, [])
 
@@ -250,7 +258,9 @@ export default function App() {
     try {
       const updated = await window.wvd.mountDisk({
         path: disk.path,
-        driveLetter: letter !== undefined ? (letter || undefined) : (disk.preferredDriveLetter || undefined),
+        driveLetter: letter !== undefined ? (letter || '') : (disk.preferredDriveLetter || ''),
+        mountPath: '',
+        noDriveLetter: false,
         readOnly: readOnly ?? false,
       })
       showToast(
@@ -954,6 +964,38 @@ export default function App() {
                         <Power className="w-3.5 h-3.5" />
                         {selectedBusy ? tr('unmounting') : tr('unmountDisk')}
                       </button>
+                      {!selectedDisk.primaryDriveLetter && (
+                        <>
+                          <select
+                            className="fluent-input w-28"
+                            value={selectedLetter}
+                            onChange={e => {
+                              const val = e.target.value
+                              setSelectedLetter(val)
+                              void window.wvd.updateDiskMeta(selectedDisk.path, { preferredDriveLetter: val })
+                            }}
+                            title={tr('preferredLetter')}
+                          >
+                            <option value="">{tr('autoLetter')}</option>
+                            {availableLettersForSelected.map(l => (
+                              <option key={l} value={l}>{tr('driveOption', { l })}</option>
+                            ))}
+                          </select>
+                          <button
+                            type="button"
+                            disabled={selectedBusy}
+                            onClick={() => void handleMount(selectedDisk, selectedLetter, selectedDisk.readOnly)}
+                            className="fluent-btn-primary"
+                          >
+                            <HardDrive className="w-3.5 h-3.5" />
+                            {selectedBusy
+                              ? tr('mounting')
+                              : selectedLetter
+                                ? tr('assignToLetterBtn', { l: selectedLetter })
+                                : tr('assignLetterBtn')}
+                          </button>
+                        </>
+                      )}
                       {(selectedDisk.primaryDriveLetter || selectedDisk.mountPaths.length > 0) && (
                         <>
                           <button
@@ -1206,7 +1248,6 @@ export default function App() {
         <CreateDiskModal
           locale={locale}
           defaultDir={config?.watchDirs[0] || snapshot?.defaultCreateDir || ''}
-          availableDriveLetters={snapshot?.availableDriveLetters ?? []}
           onClose={() => setShowCreate(false)}
           onCreate={handleCreateDisk}
         />
@@ -1278,6 +1319,63 @@ export default function App() {
               <button onClick={() => setDeleteTarget(null)} className="fluent-btn-secondary">{tr('cancel')}</button>
               <button onClick={() => void handleDeleteConfirm()} className="fluent-btn-danger">
                 {deletePhysicalFile ? tr('deletePhysicalBtn') : tr('deleteRecordBtn')}
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {showCloseConfirm && (
+        <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/40 backdrop-blur-[2px] p-4">
+          <div className="w-full max-w-md rounded-2xl bg-white dark:bg-[#222227] border border-zinc-200 dark:border-zinc-800 shadow-2xl p-5 space-y-4">
+            <div className="flex items-center justify-between">
+              <h3 className="text-sm font-semibold">{tr('closeDialogTitle')}</h3>
+              <button
+                type="button"
+                onClick={() => setShowCloseConfirm(false)}
+                className="p-1 rounded-lg hover:bg-zinc-100 dark:hover:bg-zinc-800 text-zinc-500"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+            <p className="text-xs text-zinc-600 dark:text-zinc-300 leading-relaxed">
+              {tr('closeDialogDesc')}
+            </p>
+            <label className="flex items-center gap-2 text-xs text-zinc-600 dark:text-zinc-300 cursor-pointer">
+              <input
+                type="checkbox"
+                checked={rememberCloseChoice}
+                onChange={e => setRememberCloseChoice(e.target.checked)}
+              />
+              <span>{tr('closeRememberLabel')}</span>
+            </label>
+            <div className="flex justify-end gap-2 pt-1">
+              <button
+                type="button"
+                onClick={() => setShowCloseConfirm(false)}
+                className="fluent-btn-secondary"
+              >
+                {tr('cancel')}
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  setShowCloseConfirm(false)
+                  void window.wvd.resolveClose('exit', rememberCloseChoice)
+                }}
+                className="fluent-btn-danger"
+              >
+                {tr('closeExitBtn')}
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  setShowCloseConfirm(false)
+                  void window.wvd.resolveClose('tray', rememberCloseChoice)
+                }}
+                className="fluent-btn-primary"
+              >
+                {tr('closeToTrayBtn')}
               </button>
             </div>
           </div>

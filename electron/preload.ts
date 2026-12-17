@@ -43,6 +43,7 @@ const api: WvdApi = {
   openDataDir: () => ipcRenderer.invoke('app:openDataDir'),
   openPath: targetPath => ipcRenderer.invoke('app:openPath', targetPath),
   listLocalDrives: () => ipcRenderer.invoke('app:listLocalDrives'),
+  resolveClose: (action, remember) => ipcRenderer.invoke('app:resolveClose', action, remember),
 
   startTransfer: options => ipcRenderer.invoke('transfer:start', options),
   cancelTransfer: () => ipcRenderer.invoke('transfer:cancel'),
@@ -67,6 +68,11 @@ const api: WvdApi = {
     const handler = (_evt: Electron.IpcRendererEvent, progress: TransferProgress) => cb(progress)
     ipcRenderer.on('event:transferProgress', handler)
     return () => ipcRenderer.removeListener('event:transferProgress', handler)
+  },
+  onCloseRequested: cb => {
+    const handler = () => cb()
+    ipcRenderer.on('event:closeRequested', handler)
+    return () => ipcRenderer.removeListener('event:closeRequested', handler)
   },
 }
 

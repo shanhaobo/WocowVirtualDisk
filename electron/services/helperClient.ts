@@ -13,6 +13,7 @@ const PIPE_NAME = 'WocowVirtualDiskHelper'
 const PIPE_PATH = `\\\\.\\pipe\\${PIPE_NAME}`
 const TASK_NAME = 'WocowVirtualDiskHelper'
 const HELPER_EXE_NAME = 'WocowDiskHelper.exe'
+const EXPECTED_HELPER_VERSION = '1.2.2'
 
 export class HelperClient {
   private lastError?: string
@@ -190,6 +191,7 @@ export class HelperClient {
     const normExpected = this.helperDir.replace(/\\+$/, '').toLowerCase()
     const normRegistered = (registeredHelperDir || '').replace(/\\+$/, '').toLowerCase()
     const pathMismatch = installed && Boolean(normRegistered) && normRegistered !== normExpected
+    const versionMismatch = pingRes.ok && pingRes.version !== EXPECTED_HELPER_VERSION
 
     return {
       installed,
@@ -198,7 +200,7 @@ export class HelperClient {
       taskName: TASK_NAME,
       helperDir: this.helperDir,
       registeredHelperDir,
-      pathMismatch,
+      pathMismatch: pathMismatch || versionMismatch,
       pipeName: PIPE_NAME,
       version: pingRes.version,
       lastError: this.lastError,

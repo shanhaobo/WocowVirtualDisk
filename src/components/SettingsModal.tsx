@@ -1,7 +1,7 @@
 import React, { useState } from 'react'
 import { FolderOpen, Plus, RefreshCw, ShieldAlert, ShieldCheck, Trash2, X } from 'lucide-react'
 import { LANGUAGE_LIST, t } from '../shared/i18n'
-import type { AppConfig, HelperStatus, LanguageSetting, Locale, ThemeMode } from '../shared/types'
+import type { AppConfig, CloseBehavior, HelperStatus, LanguageSetting, Locale, ThemeMode } from '../shared/types'
 
 interface Props {
   locale: Locale
@@ -172,14 +172,21 @@ export const SettingsModal: React.FC<Props> = ({
           <section className="grid grid-cols-2 gap-4">
             <div className="space-y-2.5">
               <h3 className="font-semibold text-zinc-800 dark:text-zinc-200">{tr('generalTray')}</h3>
-              <label className="flex items-center gap-2 cursor-pointer">
-                <input
-                  type="checkbox"
-                  checked={config.minimizeToTray}
-                  onChange={e => onPatchConfig({ minimizeToTray: e.target.checked })}
-                />
-                <span>{tr('minToTrayLabel')}</span>
-              </label>
+              <div>
+                <label className="block text-zinc-500 mb-1">{tr('closeBehaviorLabel')}</label>
+                <select
+                  className="fluent-input w-full"
+                  value={config.closeBehavior ?? 'ask'}
+                  onChange={e => {
+                    const val = e.target.value as CloseBehavior
+                    void onPatchConfig({ closeBehavior: val, minimizeToTray: val === 'tray' })
+                  }}
+                >
+                  <option value="ask">{tr('closeBehaviorAsk')}</option>
+                  <option value="tray">{tr('closeBehaviorTray')}</option>
+                  <option value="exit">{tr('closeBehaviorExit')}</option>
+                </select>
+              </div>
               <label className="flex items-center gap-2 cursor-pointer">
                 <input
                   type="checkbox"

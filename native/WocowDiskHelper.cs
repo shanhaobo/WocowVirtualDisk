@@ -19,8 +19,8 @@ using System.Web.Script.Serialization;
 [assembly: AssemblyDescription("WocowVirtualDisk Native Disk Management Helper")]
 [assembly: AssemblyProduct("WocowVirtualDisk")]
 [assembly: AssemblyCompany("Wocow")]
-[assembly: AssemblyVersion("1.1.0.0")]
-[assembly: AssemblyFileVersion("1.1.0.0")]
+[assembly: AssemblyVersion("1.2.2.0")]
+[assembly: AssemblyFileVersion("1.2.2.0")]
 
 namespace WocowVirtualDisk {
     internal static class VirtDiskNative {
@@ -357,6 +357,9 @@ namespace WocowVirtualDisk {
     }
 
     internal static class DiskEngine {
+        [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+        private static extern bool SetVolumeMountPoint(string lpszVolumeMountPoint, string lpszVolumeName);
+
         private const string StorageNs = @"\\.\root\Microsoft\Windows\Storage";
         private const string CimNs = @"\\.\root\cimv2";
         private static readonly DateTime UnixEpoch = new DateTime(1970, 1, 1, 0, 0, 0, DateTimeKind.Utc);
@@ -723,8 +726,106 @@ namespace WocowVirtualDisk {
             }
         }
 
-        private static void EnsurePartitionLetter(ManagementObject part, string targetLetter) {
-            string cur = ExtractDriveLetter(part, null);
+        private static string GetVolumeGuidPath(ManagementObject part, ManagementObject vol) {
+            string guid = null;
+            if (vol != null && vol["Path"] != null) {
+                guid = Convert.ToString(vol["Path"]);
+            }
+            if (string.IsNullOrEmpty(guid) && part != null) {
+                var aps = part["AccessPaths"] as string[];
+                if (aps != null) {
+                    foreach (string ap in aps) {
+                        if (!string.IsNullOrEmpty(ap) && VolumeGuidRegex.IsMatch(ap)) {
+                            guid = ap;
+                            break;
+                        }
+                    }
+                }
+            }
+            if (!string.IsNullOrEmpty(guid) && !guid.EndsWith("\\")) guid += "\\";
+            return guid;
+        }
+
+        private static ManagementObject RefreshPartition(int diskNum, ManagementObject currentPart) {
+            if (currentPart == null || diskNum < 0) return currentPart;
+            int partNum = currentPart["PartitionNumber"] != null ? Convert.ToInt32(currentPart["PartitionNumber"]) : -1;
+            if (partNum < 0) return currentPart;
+            try {
+                var scope = new ManagementScope(StorageNs);
+                var q = new ObjectQuery(string.Format("SELECT * FROM MSFT_Partition WHERE DiskNumber = {0} AND PartitionNumber = {1}", diskNum, partNum));
+                using (var searcher = new ManagementObjectSearcher(scope, q)) {
+                    foreach (ManagementObject p in searcher.Get()) return p;
+                }
+            } catch {}
+            return currentPart;
+        }
+
+        private static ManagementObject WaitForVolumeReady(int diskNum, ref ManagementObject part) {
+            ManagementObject vol = null;
+            for (int i = 0; i < 20; i++) {
+                part = RefreshPartition(diskNum, part);
+                vol = GetVolumeForPartition(part);
+                if (vol != null || !string.IsNullOrEmpty(GetVolumeGuidPath(part, vol))) {
+                    return vol;
+                }
+                Thread.Sleep(250);
+            }
+            return vol;
+        }
+
+        private static void AddFolderAccessPath(int diskNum, ref ManagementObject part, string targetMountPath) {
+            CheckNtfsHostForMountPath(targetMountPath);
+            part = RefreshPartition(diskNum, part);
+            bool alreadyHas = false;
+            var aps = part["AccessPaths"] as string[];
+            if (aps != null) {
+                foreach (string ap in aps) {
+                    if (string.Equals(NormPath(ap), targetMountPath, StringComparison.OrdinalIgnoreCase)) {
+                        alreadyHas = true;
+                        break;
+                    }
+                }
+            }
+            if (!Directory.Exists(targetMountPath)) {
+                Directory.CreateDirectory(targetMountPath);
+            } else if (!alreadyHas && Directory.GetFileSystemEntries(targetMountPath).Length > 0) {
+                throw new Exception("Target mount folder must be empty: " + targetMountPath);
+            }
+            if (alreadyHas) return;
+
+            uint lastRv = 0u;
+            for (int attempt = 0; attempt < 3; attempt++) {
+                // Note: AccessPath and AssignDriveLetter are mutually exclusive in MSFT_Partition.AddAccessPath
+                var add = part.GetMethodParameters("AddAccessPath");
+                add["AccessPath"] = targetMountPath;
+                var res = part.InvokeMethod("AddAccessPath", add, null);
+                lastRv = res != null && res["ReturnValue"] != null ? Convert.ToUInt32(res["ReturnValue"]) : 0u;
+                if (lastRv == 0u) {
+                    part = RefreshPartition(diskNum, part);
+                    return;
+                }
+                Thread.Sleep(250);
+                part = RefreshPartition(diskNum, part);
+            }
+
+            // Win32 MountMgr fallback
+            var vol = GetVolumeForPartition(part);
+            string guidPath = GetVolumeGuidPath(part, vol);
+            if (!string.IsNullOrEmpty(guidPath)) {
+                string mpWithSlash = targetMountPath.TrimEnd('\\') + "\\";
+                if (SetVolumeMountPoint(mpWithSlash, guidPath)) {
+                    part = RefreshPartition(diskNum, part);
+                    return;
+                }
+            }
+
+            throw new Exception(string.Format("Failed to mount to folder (WMI={0})", lastRv));
+        }
+
+        private static void EnsurePartitionLetter(int diskNum, ref ManagementObject part, string targetLetter) {
+            part = RefreshPartition(diskNum, part);
+            var vol = GetVolumeForPartition(part);
+            string cur = ExtractDriveLetter(part, vol);
             if (string.Equals(cur, targetLetter, StringComparison.OrdinalIgnoreCase)) return;
 
             // Check drive letter conflict
@@ -737,13 +838,87 @@ namespace WocowVirtualDisk {
                 var rem = part.GetMethodParameters("RemoveAccessPath");
                 rem["AccessPath"] = cur + ":\\";
                 part.InvokeMethod("RemoveAccessPath", rem, null);
+                Thread.Sleep(150);
+                part = RefreshPartition(diskNum, part);
             }
-            var add = part.GetMethodParameters("AddAccessPath");
-            add["AccessPath"] = targetLetter + ":\\";
-            add["AssignDriveLetter"] = false;
-            var res = part.InvokeMethod("AddAccessPath", add, null);
-            uint rv = res != null && res["ReturnValue"] != null ? Convert.ToUInt32(res["ReturnValue"]) : 0u;
-            if (rv != 0u) throw new Exception(string.Format("Failed to assign drive letter {0}: (WMI={1})", targetLetter, rv));
+
+            uint lastRv = 0u;
+            for (int attempt = 0; attempt < 3; attempt++) {
+                // Note: AccessPath and AssignDriveLetter are mutually exclusive in MSFT_Partition.AddAccessPath
+                var add = part.GetMethodParameters("AddAccessPath");
+                add["AccessPath"] = targetLetter + ":\\";
+                var res = part.InvokeMethod("AddAccessPath", add, null);
+                lastRv = res != null && res["ReturnValue"] != null ? Convert.ToUInt32(res["ReturnValue"]) : 0u;
+                if (lastRv == 0u) {
+                    for (int wait = 0; wait < 6; wait++) {
+                        part = RefreshPartition(diskNum, part);
+                        vol = GetVolumeForPartition(part);
+                        if (string.Equals(ExtractDriveLetter(part, vol), targetLetter, StringComparison.OrdinalIgnoreCase)) {
+                            return;
+                        }
+                        Thread.Sleep(200);
+                    }
+                }
+                Thread.Sleep(250);
+                part = RefreshPartition(diskNum, part);
+            }
+
+            // Win32 MountMgr fallback
+            vol = GetVolumeForPartition(part);
+            string guidPath = GetVolumeGuidPath(part, vol);
+            if (!string.IsNullOrEmpty(guidPath)) {
+                if (SetVolumeMountPoint(targetLetter + ":\\", guidPath)) {
+                    for (int wait = 0; wait < 6; wait++) {
+                        part = RefreshPartition(diskNum, part);
+                        vol = GetVolumeForPartition(part);
+                        if (string.Equals(ExtractDriveLetter(part, vol), targetLetter, StringComparison.OrdinalIgnoreCase)) {
+                            return;
+                        }
+                        Thread.Sleep(200);
+                    }
+                    return;
+                }
+            }
+
+            throw new Exception(string.Format("Failed to assign drive letter {0}: (WMI={1})", targetLetter, lastRv));
+        }
+
+        private static string AssignAutoDriveLetter(int diskNum, ref ManagementObject part) {
+            part = RefreshPartition(diskNum, part);
+            var vol = GetVolumeForPartition(part);
+            string cur = ExtractDriveLetter(part, vol);
+            if (!string.IsNullOrEmpty(cur)) return cur;
+
+            uint lastRv = 0u;
+            try {
+                var add = part.GetMethodParameters("AddAccessPath");
+                add["AssignDriveLetter"] = true;
+                var res = part.InvokeMethod("AddAccessPath", add, null);
+                lastRv = res != null && res["ReturnValue"] != null ? Convert.ToUInt32(res["ReturnValue"]) : 0u;
+                if (lastRv == 0u) {
+                    for (int wait = 0; wait < 8; wait++) {
+                        part = RefreshPartition(diskNum, part);
+                        vol = GetVolumeForPartition(part);
+                        cur = ExtractDriveLetter(part, vol);
+                        if (!string.IsNullOrEmpty(cur)) return cur;
+                        Thread.Sleep(200);
+                    }
+                }
+            } catch {}
+
+            // Fallback: pick an available drive letter and assign it explicitly (WMI + SetVolumeMountPoint)
+            Exception lastEx = null;
+            foreach (string candidate in GetAvailableDriveLetters()) {
+                try {
+                    EnsurePartitionLetter(diskNum, ref part, candidate);
+                    return candidate;
+                } catch (Exception ex) {
+                    lastEx = ex;
+                }
+            }
+
+            if (lastEx != null) throw lastEx;
+            throw new Exception(string.Format("Virtual disk attached, but Windows failed to assign a drive letter (WMI={0}).", lastRv));
         }
 
         private static Dictionary<string, object> MountDisk(IDictionary<string, object> payload) {
@@ -818,126 +993,115 @@ namespace WocowVirtualDisk {
             }
 
             // VHD / VHDX
+            bool attachNoLetter = silent || noDriveLetter || !string.IsNullOrEmpty(targetLetter) || !string.IsNullOrEmpty(targetMountPath);
+            bool newlyAttached = false;
             using (var img = GetDiskImageWmi(fullPath, fmt)) {
                 bool isAttached = img["Attached"] != null && Convert.ToBoolean(img["Attached"]);
                 if (!isAttached) {
                     var mp = img.GetMethodParameters("Mount");
                     mp["Access"] = readOnly ? (ushort)3 : (ushort)2; // 3=ReadOnly, 2=ReadWrite
-                    mp["NoDriveLetter"] = true;
+                    mp["NoDriveLetter"] = attachNoLetter;
                     var res = img.InvokeMethod("Mount", mp, null);
                     uint rv = res != null && res["ReturnValue"] != null ? Convert.ToUInt32(res["ReturnValue"]) : 0u;
                     if (rv != 0u) throw new Exception(string.Format("Failed to attach disk image (WMI={0})", rv));
+                    newlyAttached = true;
                 }
             }
 
-            int diskNum = -1;
-            ManagementObject diskObj = null;
-            for (int i = 0; i < 25; i++) {
-                using (var img = GetDiskImageWmi(fullPath, fmt)) {
-                    if (img["Number"] != null) {
-                        try { diskNum = Convert.ToInt32(img["Number"]); } catch {}
-                    }
-                    if (diskNum < 0 && img["DevicePath"] != null) {
-                        var m = PhysicalDriveRegex.Match(Convert.ToString(img["DevicePath"]));
-                        if (m.Success) diskNum = int.Parse(m.Groups[1].Value);
-                    }
-                }
-                if (diskNum >= 0) {
-                    diskObj = GetDiskByNumber(diskNum);
-                    if (diskObj != null) break;
-                }
-                Thread.Sleep(250);
-            }
-            if (diskObj == null) throw new Exception("Unable to locate attached virtual disk device.");
-
-            bool offline = diskObj["IsOffline"] != null && Convert.ToBoolean(diskObj["IsOffline"]);
-            if (offline) {
-                diskObj.InvokeMethod("Online", null, null);
-            }
-
-            List<ManagementObject> parts = new List<ManagementObject>();
-            for (int i = 0; i < 25; i++) {
-                parts = GetDataPartitions(diskNum);
-                if (parts.Count > 0) break;
-                Thread.Sleep(250);
-            }
-            if (parts.Count == 0) {
-                throw new Exception("No usable data partition found on this virtual disk (it may be uninitialized or unformatted).");
-            }
-
-            ManagementObject targetPart = null;
-            if (!string.IsNullOrEmpty(targetLetter)) {
-                foreach (var p in parts) {
-                    if (string.Equals(ExtractDriveLetter(p, null), targetLetter, StringComparison.OrdinalIgnoreCase)) {
-                        targetPart = p;
-                        break;
-                    }
-                }
-            }
-            if (targetPart == null) {
-                ulong maxSz = 0;
-                foreach (var p in parts) {
-                    ulong sz = p["Size"] != null ? Convert.ToUInt64(p["Size"]) : 0UL;
-                    if (sz >= maxSz) { maxSz = sz; targetPart = p; }
-                }
-            }
-
-            if (silent) {
-                var vol = GetVolumeForPartition(targetPart);
-                string guidPath = vol != null && vol["Path"] != null ? Convert.ToString(vol["Path"]) : null;
-                if (guidPath == null) {
-                    var aps = targetPart["AccessPaths"] as string[];
-                    if (aps != null) {
-                        foreach (string ap in aps) {
-                            if (VolumeGuidRegex.IsMatch(ap)) { guidPath = ap; break; }
+            try {
+                int diskNum = -1;
+                ManagementObject diskObj = null;
+                for (int i = 0; i < 25; i++) {
+                    using (var img = GetDiskImageWmi(fullPath, fmt)) {
+                        if (img["Number"] != null) {
+                            try { diskNum = Convert.ToInt32(img["Number"]); } catch {}
+                        }
+                        if (diskNum < 0 && img["DevicePath"] != null) {
+                            var m = PhysicalDriveRegex.Match(Convert.ToString(img["DevicePath"]));
+                            if (m.Success) diskNum = int.Parse(m.Groups[1].Value);
                         }
                     }
+                    if (diskNum >= 0) {
+                        diskObj = GetDiskByNumber(diskNum);
+                        if (diskObj != null) break;
+                    }
+                    Thread.Sleep(250);
                 }
-                return new Dictionary<string, object> {
-                    { "disk", InspectSingle(fullPath) },
-                    { "guidPath", guidPath },
-                    { "silent", true }
-                };
-            }
+                if (diskObj == null) throw new Exception("Unable to locate attached virtual disk device.");
 
-            if (!string.IsNullOrEmpty(targetMountPath)) {
-                CheckNtfsHostForMountPath(targetMountPath);
-                bool alreadyHas = false;
-                var aps = targetPart["AccessPaths"] as string[];
-                if (aps != null) {
-                    foreach (string ap in aps) {
-                        if (string.Equals(NormPath(ap), targetMountPath, StringComparison.OrdinalIgnoreCase)) {
-                            alreadyHas = true;
+                bool offline = diskObj["IsOffline"] != null && Convert.ToBoolean(diskObj["IsOffline"]);
+                if (offline) {
+                    diskObj.InvokeMethod("Online", null, null);
+                }
+
+                List<ManagementObject> parts = new List<ManagementObject>();
+                for (int i = 0; i < 25; i++) {
+                    parts = GetDataPartitions(diskNum);
+                    if (parts.Count > 0) break;
+                    Thread.Sleep(250);
+                }
+                if (parts.Count == 0) {
+                    throw new Exception("No usable data partition found on this virtual disk (it may be uninitialized or unformatted).");
+                }
+
+                ManagementObject targetPart = null;
+                if (!string.IsNullOrEmpty(targetLetter)) {
+                    foreach (var p in parts) {
+                        if (string.Equals(ExtractDriveLetter(p, null), targetLetter, StringComparison.OrdinalIgnoreCase)) {
+                            targetPart = p;
                             break;
                         }
                     }
                 }
-                if (!Directory.Exists(targetMountPath)) {
-                    Directory.CreateDirectory(targetMountPath);
-                } else if (!alreadyHas && Directory.GetFileSystemEntries(targetMountPath).Length > 0) {
-                    throw new Exception("Target mount folder must be empty: " + targetMountPath);
-                }
-                if (!alreadyHas) {
-                    var add = targetPart.GetMethodParameters("AddAccessPath");
-                    add["AccessPath"] = targetMountPath;
-                    add["AssignDriveLetter"] = false;
-                    var res = targetPart.InvokeMethod("AddAccessPath", add, null);
-                    uint rv = res != null && res["ReturnValue"] != null ? Convert.ToUInt32(res["ReturnValue"]) : 0u;
-                    if (rv != 0u) throw new Exception(string.Format("Failed to mount to folder (WMI={0})", rv));
-                }
-            }
-
-            if (!noDriveLetter) {
-                if (!string.IsNullOrEmpty(targetLetter)) {
-                    EnsurePartitionLetter(targetPart, targetLetter);
-                } else if (string.IsNullOrEmpty(targetMountPath)) {
-                    string cur = ExtractDriveLetter(targetPart, null);
-                    if (string.IsNullOrEmpty(cur)) {
-                        var add = targetPart.GetMethodParameters("AddAccessPath");
-                        add["AssignDriveLetter"] = true;
-                        targetPart.InvokeMethod("AddAccessPath", add, null);
+                if (targetPart == null) {
+                    ulong maxSz = 0;
+                    foreach (var p in parts) {
+                        ulong sz = p["Size"] != null ? Convert.ToUInt64(p["Size"]) : 0UL;
+                        if (sz >= maxSz) { maxSz = sz; targetPart = p; }
                     }
                 }
+
+                var vol = WaitForVolumeReady(diskNum, ref targetPart);
+
+                if (silent) {
+                    string guidPath = GetVolumeGuidPath(targetPart, vol);
+                    return new Dictionary<string, object> {
+                        { "disk", InspectSingle(fullPath) },
+                        { "guidPath", guidPath },
+                        { "silent", true }
+                    };
+                }
+
+                if (!string.IsNullOrEmpty(targetMountPath)) {
+                    AddFolderAccessPath(diskNum, ref targetPart, targetMountPath);
+                }
+
+                if (!noDriveLetter) {
+                    if (!string.IsNullOrEmpty(targetLetter)) {
+                        EnsurePartitionLetter(diskNum, ref targetPart, targetLetter);
+                    } else if (string.IsNullOrEmpty(targetMountPath)) {
+                        // Give Windows MountMgr a brief window if we attached with NoDriveLetter=false
+                        if (newlyAttached && !attachNoLetter) {
+                            for (int i = 0; i < 6; i++) {
+                                targetPart = RefreshPartition(diskNum, targetPart);
+                                if (!string.IsNullOrEmpty(ExtractDriveLetter(targetPart, GetVolumeForPartition(targetPart)))) {
+                                    break;
+                                }
+                                Thread.Sleep(250);
+                            }
+                        }
+                        AssignAutoDriveLetter(diskNum, ref targetPart);
+                    }
+                }
+            } catch {
+                if (newlyAttached) {
+                    try {
+                        using (var img = GetDiskImageWmi(fullPath, fmt)) {
+                            img.InvokeMethod("Dismount", null, null);
+                        }
+                    } catch {}
+                }
+                throw;
             }
 
             return new Dictionary<string, object> {
@@ -1115,26 +1279,18 @@ namespace WocowVirtualDisk {
                 WriteCreateProgress(progressFile, "mounting", 99.0, (long)sizeBytes, (long)sizeBytes, 0.0, sw.Elapsed.TotalSeconds, 1);
                 if (mountAfter) {
                     if (!string.IsNullOrEmpty(mountPath)) {
-                        if (!Directory.Exists(mountPath)) Directory.CreateDirectory(mountPath);
-                        var addMp = part.GetMethodParameters("AddAccessPath");
-                        addMp["AccessPath"] = mountPath;
-                        addMp["AssignDriveLetter"] = false;
-                        part.InvokeMethod("AddAccessPath", addMp, null);
+                        AddFolderAccessPath(diskNum, ref part, mountPath);
                     }
                     if (!noDriveLetter) {
                         string rawLetter = GetStr(payload, "driveLetter").Trim().TrimEnd(':').ToUpperInvariant();
                         if (rawLetter.Length >= 1 && rawLetter[0] >= 'A' && rawLetter[0] <= 'Z') {
                             try {
-                                EnsurePartitionLetter(part, rawLetter.Substring(0, 1));
+                                EnsurePartitionLetter(diskNum, ref part, rawLetter.Substring(0, 1));
                             } catch {
-                                var addAuto = part.GetMethodParameters("AddAccessPath");
-                                addAuto["AssignDriveLetter"] = true;
-                                part.InvokeMethod("AddAccessPath", addAuto, null);
+                                AssignAutoDriveLetter(diskNum, ref part);
                             }
                         } else if (string.IsNullOrEmpty(mountPath)) {
-                            var addAuto = part.GetMethodParameters("AddAccessPath");
-                            addAuto["AssignDriveLetter"] = true;
-                            part.InvokeMethod("AddAccessPath", addAuto, null);
+                            AssignAutoDriveLetter(diskNum, ref part);
                         }
                     }
                 } else {
@@ -1451,7 +1607,7 @@ namespace WocowVirtualDisk {
                     var principal = new WindowsPrincipal(WindowsIdentity.GetCurrent());
                     return new Dictionary<string, object> {
                         { "ok", true },
-                        { "version", "1.1.0" },
+                        { "version", "1.2.2" },
                         { "pid", Process.GetCurrentProcess().Id },
                         { "isAdmin", principal.IsInRole(WindowsBuiltInRole.Administrator) }
                     };

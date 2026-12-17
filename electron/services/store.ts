@@ -53,6 +53,10 @@ export class ConfigStore {
             ? parsed.language
             : 'auto',
         minimizeToTray: parsed.minimizeToTray ?? true,
+        closeBehavior:
+          parsed.closeBehavior === 'tray' || parsed.closeBehavior === 'exit' || parsed.closeBehavior === 'ask'
+            ? parsed.closeBehavior
+            : 'ask',
         startWithWindows: parsed.startWithWindows ?? false,
       }
     } catch {

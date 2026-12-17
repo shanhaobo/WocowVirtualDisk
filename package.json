@@ -1,6 +1,6 @@
 {
   "name": "wocow-virtual-disk",
-  "version": "1.2.1",
+  "version": "1.2.3",
   "private": true,
   "productName": "WocowVirtualDisk",
   "description": "Windows 虚拟磁盘管理器（支持 VHDX/VHD/ISO 管理、静默预览与离线索引）",
@@ -10,7 +10,7 @@
   "scripts": {
     "dev": "npm run build:main && concurrently --kill-others --success first --names vite,electron \"vite\" \"wait-on --timeout 60000 http-get://127.0.0.1:5174/ && cross-env VITE_DEV_SERVER_URL=http://127.0.0.1:5174 electron .\"",
     "build:helper": "C:\\Windows\\Microsoft.NET\\Framework64\\v4.0.30319\\csc.exe /nologo /target:winexe /optimize+ /platform:x64 /win32icon:resources\\icon.ico /r:System.dll /r:System.Core.dll /r:System.Management.dll /r:System.Web.Extensions.dll /out:resources\\WocowDiskHelper.exe native\\WocowDiskHelper.cs",
-    "build:main": "tsup electron/main.ts electron/preload.ts --tsconfig tsconfig.node.json --format cjs --platform node --target node24 --external electron --external node:sqlite --out-dir dist-electron --clean",
+    "build:main": "tsup electron/main.ts electron/preload.ts electron/indexWorker.ts --tsconfig tsconfig.node.json --format cjs --platform node --target node24 --external electron --external node:sqlite --out-dir dist-electron --clean",
     "build:renderer": "vite build",
     "build": "npm run build:helper && npm run build:main && npm run build:renderer",
     "typecheck": "tsc --noEmit",

@@ -8,7 +8,6 @@ import { OperationProgressModal } from './OperationProgressModal'
 interface Props {
   locale: Locale
   defaultDir: string
-  availableDriveLetters: string[]
   onClose: () => void
   onCreate: (options: CreateDiskOptions) => Promise<void>
 }
@@ -25,7 +24,6 @@ const SIZE_PRESETS = [
 export const CreateDiskModal: React.FC<Props> = ({
   locale,
   defaultDir,
-  availableDriveLetters,
   onClose,
   onCreate,
 }) => {
@@ -34,10 +32,6 @@ export const CreateDiskModal: React.FC<Props> = ({
   const [directory, setDirectory] = useState(defaultDir)
   const [sizeGB, setSizeGB] = useState(500)
   const [volumeLabel, setVolumeLabel] = useState('')
-  const [driveLetter, setDriveLetter] = useState(availableDriveLetters[0] || '')
-  const [mountAfterCreate, setMountAfterCreate] = useState(true)
-  const [mountMode, setMountMode] = useState<'drive' | 'folder'>('drive')
-  const [mountPath, setMountPath] = useState('')
 
   const [showAdvanced, setShowAdvanced] = useState(false)
   const [format, setFormat] = useState<'vhdx' | 'vhd'>('vhdx')
@@ -79,11 +73,6 @@ export const CreateDiskModal: React.FC<Props> = ({
     if (picked) setDirectory(picked)
   }
 
-  const handlePickMountPath = async () => {
-    const picked = await window.wvd.pickDirectory(tr('mountFolderTargetLabel'), mountPath)
-    if (picked) setMountPath(picked)
-  }
-
   const handleCancelCreate = async () => {
     setCancelling(true)
     try {
@@ -101,10 +90,6 @@ export const CreateDiskModal: React.FC<Props> = ({
     }
     if (!directory.trim()) {
       setFormError(tr('errDirRequired'))
-      return
-    }
-    if (mountAfterCreate && mountMode === 'folder' && !mountPath.trim()) {
-      setFormError(tr('errMountPathRequired'))
       return
     }
 
@@ -128,7 +113,6 @@ export const CreateDiskModal: React.FC<Props> = ({
     setShowProgressModal(true)
 
     try {
-      const noDriveLetter = mountMode === 'folder'
       await onCreate({
         name: name.trim(),
         directory: directory.trim(),
@@ -138,10 +122,7 @@ export const CreateDiskModal: React.FC<Props> = ({
         partitionStyle,
         fileSystem,
         volumeLabel: volumeLabel.trim() || name.trim().replace(/\.(vhdx|vhd)$/i, ''),
-        driveLetter: noDriveLetter ? undefined : (driveLetter || undefined),
-        mountPath: mountMode === 'folder' ? mountPath.trim() : undefined,
-        noDriveLetter,
-        mountAfterCreate,
+        mountAfterCreate: false,
       })
       setCreateStatus('completed')
       setProgress(prev =>
@@ -334,131 +315,16 @@ export const CreateDiskModal: React.FC<Props> = ({
               </div>
             </div>
 
-            {/* Card Group 2: Unified Mount Method (Drive Letter [default] vs Folder Mount) right below Allocation */}
-            <div className="col-span-2 space-y-2">
-              <div className="flex items-center justify-between">
-                <label className="text-xs font-medium text-zinc-600 dark:text-zinc-300">{tr('mountModeLabel')}</label>
-                <label className="flex items-center gap-1.5 text-[11px] text-zinc-600 dark:text-zinc-300 cursor-pointer">
-                  <input
-                    type="checkbox"
-                    checked={mountAfterCreate}
-                    onChange={e => setMountAfterCreate(e.target.checked)}
-                    className="rounded border-zinc-300"
-                  />
-                  {tr('mountAfterCreate')}
-                </label>
-              </div>
-
-              {mountAfterCreate && (
-                <>
-                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
-                    <label
-                      className={`flex items-start gap-2.5 p-3 rounded-xl border cursor-pointer transition ${
-                        mountMode === 'drive'
-                          ? 'border-[#0067C0] bg-[#0067C0]/5 dark:border-[#60CDFF] dark:bg-[#60CDFF]/10'
-                          : 'border-zinc-200 dark:border-zinc-700 hover:bg-zinc-50 dark:hover:bg-zinc-800/50'
-                      }`}
-                    >
-                      <input
-                        type="radio"
-                        name="createMountMode"
-                        value="drive"
-                        checked={mountMode === 'drive'}
-                        onChange={() => setMountMode('drive')}
-                        className="mt-0.5 accent-[#0067C0] dark:accent-[#60CDFF]"
-                      />
-                      <div className="min-w-0 space-y-1">
-                        <div className="flex items-center gap-1.5 text-xs font-semibold text-zinc-800 dark:text-zinc-100">
-                          <span>{tr('mountToDriveTitle')}</span>
-                          <span className="px-1.5 py-0.5 rounded-full text-[10px] font-medium bg-emerald-100 text-emerald-700 dark:bg-emerald-950 dark:text-emerald-300">
-                            {tr('recommendedBadge')}
-                          </span>
-                        </div>
-                        <p className="text-[11px] leading-snug text-emerald-700 dark:text-emerald-400">{tr('mountToDrivePro')}</p>
-                        <p className="text-[11px] leading-snug text-zinc-500 dark:text-zinc-400">{tr('mountToDriveCon')}</p>
-                      </div>
-                    </label>
-
-                    <label
-                      className={`flex items-start gap-2.5 p-3 rounded-xl border cursor-pointer transition ${
-                        mountMode === 'folder'
-                          ? 'border-[#0067C0] bg-[#0067C0]/5 dark:border-[#60CDFF] dark:bg-[#60CDFF]/10'
-                          : 'border-zinc-200 dark:border-zinc-700 hover:bg-zinc-50 dark:hover:bg-zinc-800/50'
-                      }`}
-                    >
-                      <input
-                        type="radio"
-                        name="createMountMode"
-                        value="folder"
-                        checked={mountMode === 'folder'}
-                        onChange={() => setMountMode('folder')}
-                        className="mt-0.5 accent-[#0067C0] dark:accent-[#60CDFF]"
-                      />
-                      <div className="min-w-0 space-y-1">
-                        <div className="text-xs font-semibold text-zinc-800 dark:text-zinc-100">{tr('mountToFolderTitle')}</div>
-                        <p className="text-[11px] leading-snug text-emerald-700 dark:text-emerald-400">{tr('mountToFolderPro')}</p>
-                        <p className="text-[11px] leading-snug text-zinc-500 dark:text-zinc-400">{tr('mountToFolderCon')}</p>
-                      </div>
-                    </label>
-                  </div>
-
-                  {mountMode === 'drive' ? (
-                    <div className="grid grid-cols-2 gap-3 pt-1">
-                      <div>
-                        <label className="block text-xs font-medium text-zinc-600 dark:text-zinc-300 mb-1">{tr('preferredLetter')}</label>
-                        <select
-                          className="fluent-input w-full"
-                          value={driveLetter}
-                          onChange={e => setDriveLetter(e.target.value)}
-                        >
-                          <option value="">{tr('autoAssignLetter')}</option>
-                          {availableDriveLetters.map(l => (
-                            <option key={l} value={l}>{l}:</option>
-                          ))}
-                        </select>
-                      </div>
-                      <div>
-                        <label className="block text-xs font-medium text-zinc-600 dark:text-zinc-300 mb-1">{tr('volumeLabel')}</label>
-                        <input
-                          type="text"
-                          className="fluent-input w-full"
-                          placeholder={tr('volumeLabelPlaceholder')}
-                          value={volumeLabel}
-                          onChange={e => setVolumeLabel(e.target.value)}
-                        />
-                      </div>
-                    </div>
-                  ) : (
-                    <div className="grid grid-cols-2 gap-3 pt-1">
-                      <div className="col-span-2">
-                        <label className="block text-xs font-medium text-zinc-600 dark:text-zinc-300 mb-1">{tr('mountFolderTargetLabel')}</label>
-                        <div className="flex gap-2">
-                          <input
-                            type="text"
-                            className="fluent-input flex-1 font-mono"
-                            placeholder={tr('mountFolderOptPlaceholder')}
-                            value={mountPath}
-                            onChange={e => setMountPath(e.target.value)}
-                          />
-                          <button type="button" onClick={handlePickMountPath} className="fluent-btn-secondary shrink-0">
-                            <FolderOpen className="w-3.5 h-3.5" /> {tr('choose')}
-                          </button>
-                        </div>
-                      </div>
-                      <div className="col-span-2">
-                        <label className="block text-xs font-medium text-zinc-600 dark:text-zinc-300 mb-1">{tr('volumeLabel')}</label>
-                        <input
-                          type="text"
-                          className="fluent-input w-full"
-                          placeholder={tr('volumeLabelPlaceholder')}
-                          value={volumeLabel}
-                          onChange={e => setVolumeLabel(e.target.value)}
-                        />
-                      </div>
-                    </div>
-                  )}
-                </>
-              )}
+            {/* Volume Label */}
+            <div className="col-span-2">
+              <label className="block text-xs font-medium text-zinc-600 dark:text-zinc-300 mb-1">{tr('volumeLabel')}</label>
+              <input
+                type="text"
+                className="fluent-input w-full"
+                placeholder={tr('volumeLabelPlaceholder')}
+                value={volumeLabel}
+                onChange={e => setVolumeLabel(e.target.value)}
+              />
             </div>
           </div>
 

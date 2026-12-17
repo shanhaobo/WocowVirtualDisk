@@ -65,6 +65,7 @@ export interface WvdApi {
   openDataDir(): Promise<void>
   openPath(targetPath: string): Promise<void>
   listLocalDrives(): Promise<Array<{ letter: string; path: string }>>
+  resolveClose(action: 'tray' | 'exit', remember: boolean): Promise<void>
 
   // High-speed disk transfer (Robocopy / FastCopy style)
   startTransfer(options: TransferOptions): Promise<string>
@@ -76,6 +77,7 @@ export interface WvdApi {
   onIndexProgress(cb: (progress: IndexProgress) => void): () => void
   onCreateProgress(cb: (progress: CreateDiskProgress) => void): () => void
   onTransferProgress(cb: (progress: TransferProgress) => void): () => void
+  onCloseRequested(cb: () => void): () => void
 }
 
 declare global {

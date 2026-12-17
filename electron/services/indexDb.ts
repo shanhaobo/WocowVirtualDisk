@@ -1,8 +1,11 @@
-import { lstat, readdir } from 'node:fs/promises'
-import { extname, join } from 'node:path'
+import { existsSync } from 'node:fs'
+import { join } from 'node:path'
 import type { DatabaseSync as DatabaseSyncType } from 'node:sqlite'
+import { Worker } from 'node:worker_threads'
 import type { BrowseEntry, IndexProgress, IndexSummary } from '../../src/shared/types'
 import type { HelperClient } from './helperClient'
+
+const HELPER_PIPE_PATH = '\\\\.\\pipe\\WocowVirtualDiskHelper'
 
 function createSqliteDatabase(dbPath: string): DatabaseSyncType {
   const sqliteMod = process.getBuiltinModule?.('node:sqlite') as
@@ -14,34 +17,44 @@ function createSqliteDatabase(dbPath: string): DatabaseSyncType {
   return new sqliteMod.DatabaseSync(dbPath)
 }
 
-interface RawFileRow {
-  relPath: string
-  parentPath: string
-  name: string
-  nameLower: string
-  isDir: number
-  sizeBytes: number
-  mtimeMs: number
-  ext: string
+function resolveIndexWorkerScript(): { scriptPath: string; execArgv?: string[] } {
+  if (typeof __dirname !== 'undefined') {
+    if (__dirname.includes('app.asar')) {
+      const unpacked = join(__dirname.replace(/app\.asar(?!\.unpacked)/, 'app.asar.unpacked'), 'indexWorker.cjs')
+      if (existsSync(unpacked)) return { scriptPath: unpacked }
+    }
+    const sibling = join(__dirname, 'indexWorker.cjs')
+    if (existsSync(sibling)) return { scriptPath: sibling }
+  }
+  const built = join(process.cwd(), 'dist-electron', 'indexWorker.cjs')
+  if (existsSync(built)) return { scriptPath: built }
+  const tsSrc = join(process.cwd(), 'electron', 'indexWorker.ts')
+  return { scriptPath: tsSrc, execArgv: ['--experimental-transform-types'] }
 }
 
-interface HelperFsListResponse {
-  entries: BrowseEntry[]
+interface ActiveIndexJob {
+  worker: Worker
+  cancelArr: Int32Array
+  cancelled: boolean
+  progress: IndexProgress
 }
 
 export class IndexDatabase {
+  private readonly dbPath: string
   private readonly db: DatabaseSyncType
-  private readonly activeJobs = new Map<string, { cancelled: boolean; progress: IndexProgress }>()
+  private readonly activeJobs = new Map<string, ActiveIndexJob>()
 
   constructor(
     dbPath: string,
     private readonly onProgress?: (progress: IndexProgress) => void,
   ) {
+    this.dbPath = dbPath
     this.db = createSqliteDatabase(dbPath)
     this.db.exec(`
       PRAGMA journal_mode = WAL;
       PRAGMA synchronous = NORMAL;
       PRAGMA temp_store = MEMORY;
+      PRAGMA busy_timeout = 10000;
 
       CREATE TABLE IF NOT EXISTS disk_index_meta (
         disk_id TEXT PRIMARY KEY,
@@ -76,7 +89,15 @@ export class IndexDatabase {
   close(): void {
     for (const job of this.activeJobs.values()) {
       job.cancelled = true
+      Atomics.store(job.cancelArr, 0, 1)
+      try {
+        job.worker.postMessage({ type: 'cancel' })
+        void job.worker.terminate()
+      } catch {
+        // ignore
+      }
     }
+    this.activeJobs.clear()
     this.db.close()
   }
 
@@ -92,6 +113,12 @@ export class IndexDatabase {
     const job = this.activeJobs.get(diskId)
     if (job) {
       job.cancelled = true
+      Atomics.store(job.cancelArr, 0, 1)
+      try {
+        job.worker.postMessage({ type: 'cancel' })
+      } catch {
+        // ignore
+      }
     }
   }
 
@@ -274,245 +301,96 @@ export class IndexDatabase {
       return null
     }
 
-    const ignoreSet = new Set(ignorePatterns.map(p => p.trim().toLowerCase()).filter(Boolean))
-    const jobState = {
-      cancelled: false,
-      progress: {
-        diskId,
-        diskPath,
-        status: 'running' as const,
-        scannedFiles: 0,
-        scannedDirs: 0,
-        scannedBytes: 0,
-        currentPath: '',
-      } as IndexProgress,
+    const cancelSab = new SharedArrayBuffer(4)
+    const cancelArr = new Int32Array(cancelSab)
+    const { scriptPath, execArgv } = resolveIndexWorkerScript()
+
+    const initialProgress: IndexProgress = {
+      diskId,
+      diskPath,
+      status: 'running',
+      scannedFiles: 0,
+      scannedDirs: 0,
+      scannedBytes: 0,
+      currentPath: '',
     }
-    this.activeJobs.set(diskId, jobState)
-    this.emitProgress(jobState.progress)
 
-    const rows: RawFileRow[] = []
-    const dirSizes = new Map<string, number>()
-    let fileCount = 0
-    let dirCount = 0
-    let totalBytes = 0
-    let lastEmit = Date.now()
-    let useHelperFs = false
-    let dirsVisited = 0
-
-    const normalizedRoot = rootPath.endsWith('\\') ? rootPath : `${rootPath}\\`
-
-    // Test direct fs access first; if EACCES on \\?\Volume{...}\ switch to helper fsListDir
-    try {
-      await readdir(normalizedRoot)
-    } catch {
-      if (helperClient) {
-        useHelperFs = true
-      } else {
-        jobState.progress.status = 'error'
-        jobState.progress.error = '无法访问虚拟磁盘根目录'
-        this.emitProgress(jobState.progress)
+    return new Promise<IndexSummary | null>((resolve, reject) => {
+      let settled = false
+      let workerRef: Worker | null = null
+      const finish = (err: Error | null, result?: IndexSummary | null) => {
+        if (settled) return
+        settled = true
         this.activeJobs.delete(diskId)
-        throw new Error('无法访问虚拟磁盘根目录')
+        if (workerRef) {
+          workerRef.unref()
+          void workerRef.terminate().catch(() => {})
+        }
+        if (err) reject(err)
+        else resolve(result ?? null)
       }
-    }
 
-    const stack: string[] = ['']
-    try {
-      while (stack.length > 0) {
-        if (jobState.cancelled) {
-          jobState.progress.status = 'cancelled'
-          this.emitProgress(jobState.progress)
-          return null
+      const worker = new Worker(scriptPath, {
+        workerData: {
+          dbPath: this.dbPath,
+          diskId,
+          diskPath,
+          rootPath,
+          ignorePatterns,
+          pipePath: helperClient ? HELPER_PIPE_PATH : undefined,
+          cancelSab,
+        },
+        ...(execArgv ? { execArgv } : {}),
+      })
+      workerRef = worker
+
+      const job: ActiveIndexJob = {
+        worker,
+        cancelArr,
+        cancelled: false,
+        progress: initialProgress,
+      }
+      this.activeJobs.set(diskId, job)
+      this.emitProgress(job.progress)
+
+      worker.on('message', (msg: { type: string; progress?: IndexProgress; summary?: IndexSummary; error?: string }) => {
+        if (msg.type === 'progress' && msg.progress) {
+          job.progress = msg.progress
+          this.emitProgress(job.progress)
+        } else if (msg.type === 'done') {
+          finish(null, msg.summary ?? null)
+        } else if (msg.type === 'cancelled') {
+          finish(null, null)
+        } else if (msg.type === 'error') {
+          job.progress = { ...job.progress, status: 'error', error: msg.error || '索引失败' }
+          this.emitProgress(job.progress)
+          finish(new Error(msg.error || '索引失败'))
         }
+      })
 
-        const relDir = stack.pop()!
-        dirsVisited++
-        if (dirsVisited % 80 === 0) {
-          await new Promise<void>(resolve => setImmediate(resolve))
-        }
+      worker.on('error', err => {
+        job.progress = { ...job.progress, status: 'error', error: err.message }
+        this.emitProgress(job.progress)
+        finish(err)
+      })
 
-        const now = Date.now()
-        if (now - lastEmit >= 250) {
-          lastEmit = now
-          jobState.progress.scannedFiles = fileCount
-          jobState.progress.scannedDirs = dirCount
-          jobState.progress.scannedBytes = totalBytes
-          jobState.progress.currentPath = relDir || '\\'
-          this.emitProgress(jobState.progress)
-        }
-
-        if (useHelperFs && helperClient) {
-          try {
-            const res = await helperClient.invoke<HelperFsListResponse>('fsListDir', {
-              rootPath: normalizedRoot,
-              relPath: relDir,
-            })
-            for (const item of res.entries || []) {
-              if (shouldIgnore(item.name, item.relPath, ignoreSet)) continue
-              const rel = normalizeRelPath(item.relPath)
-              const parent = normalizeRelPath(item.parentPath)
-              if (item.isDir) {
-                dirCount++
-                rows.push({
-                  relPath: rel,
-                  parentPath: parent,
-                  name: item.name,
-                  nameLower: item.name.toLowerCase(),
-                  isDir: 1,
-                  sizeBytes: 0,
-                  mtimeMs: item.mtimeMs,
-                  ext: '',
-                })
-                stack.push(rel)
-              } else {
-                fileCount++
-                totalBytes += item.sizeBytes
-                rows.push({
-                  relPath: rel,
-                  parentPath: parent,
-                  name: item.name,
-                  nameLower: item.name.toLowerCase(),
-                  isDir: 0,
-                  sizeBytes: item.sizeBytes,
-                  mtimeMs: item.mtimeMs,
-                  ext: item.ext,
-                })
-                accumulateAncestors(parent, item.sizeBytes, dirSizes)
-              }
-            }
-          } catch {
-            // skip unreadable directory
-          }
-          continue
-        }
-
-        const absDir = relDir ? join(normalizedRoot, relDir) : normalizedRoot
-        let dirents
-        try {
-          dirents = await readdir(absDir, { withFileTypes: true })
-        } catch {
-          continue
-        }
-
-        for (const d of dirents) {
-          const childRel = relDir ? `${relDir}\\${d.name}` : d.name
-          if (shouldIgnore(d.name, childRel, ignoreSet)) continue
-          if (d.isSymbolicLink()) continue
-
-          const fullChild = join(absDir, d.name)
-          if (d.isDirectory()) {
-            dirCount++
-            let mtimeMs = 0
-            try {
-              const st = await lstat(fullChild)
-              mtimeMs = Math.round(st.mtimeMs)
-            } catch {
-              // ignore
-            }
-            rows.push({
-              relPath: childRel,
-              parentPath: relDir,
-              name: d.name,
-              nameLower: d.name.toLowerCase(),
-              isDir: 1,
-              sizeBytes: 0,
-              mtimeMs,
-              ext: '',
-            })
-            stack.push(childRel)
-          } else if (d.isFile()) {
-            let size = 0
-            let mtimeMs = 0
-            try {
-              const st = await lstat(fullChild)
-              size = st.size
-              mtimeMs = Math.round(st.mtimeMs)
-            } catch {
-              continue
-            }
-            fileCount++
-            totalBytes += size
-            rows.push({
-              relPath: childRel,
-              parentPath: relDir,
-              name: d.name,
-              nameLower: d.name.toLowerCase(),
-              isDir: 0,
-              sizeBytes: size,
-              mtimeMs,
-              ext: extname(d.name).toLowerCase(),
-            })
-            accumulateAncestors(relDir, size, dirSizes)
+      worker.on('exit', code => {
+        if (!settled) {
+          if (job.cancelled) {
+            job.progress = { ...job.progress, status: 'cancelled' }
+            this.emitProgress(job.progress)
+            finish(null, null)
+          } else if (code !== 0) {
+            const err = new Error(`索引工作线程异常退出 (code=${code})`)
+            job.progress = { ...job.progress, status: 'error', error: err.message }
+            this.emitProgress(job.progress)
+            finish(err)
+          } else {
+            finish(null, null)
           }
         }
-      }
-
-      if (jobState.cancelled) {
-        jobState.progress.status = 'cancelled'
-        this.emitProgress(jobState.progress)
-        return null
-      }
-
-      // Apply rolled-up directory sizes
-      for (const row of rows) {
-        if (row.isDir === 1) {
-          row.sizeBytes = dirSizes.get(row.relPath) ?? 0
-        }
-      }
-
-      // Atomic SQLite write
-      const indexedAt = new Date().toISOString()
-      const delStmt = this.db.prepare('DELETE FROM file_entries WHERE disk_id = ?')
-      const insStmt = this.db.prepare(
-        `INSERT INTO file_entries (disk_id, rel_path, parent_path, name, name_lower, is_dir, size_bytes, mtime_ms, ext)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-      )
-      const upsertMeta = this.db.prepare(
-        `INSERT INTO disk_index_meta (disk_id, disk_path, last_indexed_at, file_count, dir_count, total_bytes)
-         VALUES (?, ?, ?, ?, ?, ?)
-         ON CONFLICT(disk_id) DO UPDATE SET
-           disk_path = excluded.disk_path,
-           last_indexed_at = excluded.last_indexed_at,
-           file_count = excluded.file_count,
-           dir_count = excluded.dir_count,
-           total_bytes = excluded.total_bytes`,
-      )
-
-      this.db.exec('BEGIN')
-      try {
-        delStmt.run(diskId)
-        for (const r of rows) {
-          insStmt.run(diskId, r.relPath, r.parentPath, r.name, r.nameLower, r.isDir, r.sizeBytes, r.mtimeMs, r.ext)
-        }
-        upsertMeta.run(diskId, diskPath, indexedAt, fileCount, dirCount, totalBytes)
-        this.db.exec('COMMIT')
-      } catch (err) {
-        this.db.exec('ROLLBACK')
-        throw err
-      }
-
-      jobState.progress.status = 'completed'
-      jobState.progress.scannedFiles = fileCount
-      jobState.progress.scannedDirs = dirCount
-      jobState.progress.scannedBytes = totalBytes
-      jobState.progress.currentPath = ''
-      this.emitProgress(jobState.progress)
-
-      return {
-        diskId,
-        lastIndexedAt: indexedAt,
-        fileCount,
-        dirCount,
-        totalBytes,
-      }
-    } catch (err) {
-      jobState.progress.status = 'error'
-      jobState.progress.error = (err as Error).message
-      this.emitProgress(jobState.progress)
-      throw err
-    } finally {
-      this.activeJobs.delete(diskId)
-    }
+      })
+    })
   }
 
   private emitProgress(progress: IndexProgress): void {
@@ -522,25 +400,4 @@ export class IndexDatabase {
 
 function normalizeRelPath(p: string): string {
   return p.trim().replace(/\//g, '\\').replace(/^\\+/, '').replace(/\\+$/, '')
-}
-
-function shouldIgnore(name: string, relPath: string, ignoreSet: Set<string>): boolean {
-  const lowerName = name.toLowerCase()
-  if (ignoreSet.has(lowerName)) return true
-  const lowerRel = relPath.replace(/\\/g, '/').toLowerCase()
-  for (const pat of ignoreSet) {
-    if (pat.includes('/') && lowerRel.endsWith(pat)) return true
-  }
-  return false
-}
-
-function accumulateAncestors(parentRel: string, bytes: number, dirSizes: Map<string, number>): void {
-  if (!parentRel || bytes <= 0) return
-  let cur = parentRel
-  while (cur) {
-    dirSizes.set(cur, (dirSizes.get(cur) ?? 0) + bytes)
-    const idx = cur.lastIndexOf('\\')
-    if (idx === -1) break
-    cur = cur.slice(0, idx)
-  }
 }

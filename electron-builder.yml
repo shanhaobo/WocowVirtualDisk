@@ -3,6 +3,8 @@ productName: WocowVirtualDisk
 directories:
   output: release
 asar: true
+asarUnpack:
+  - dist-electron/indexWorker.cjs
 files:
   - dist/**/*
   - dist-electron/**/*
