@@ -1,0 +1,21 @@
+appId: com.wocow.virtualdisk
+productName: WocowVirtualDisk
+directories:
+  output: release
+asar: true
+files:
+  - dist/**/*
+  - dist-electron/**/*
+  - package.json
+extraResources:
+  - resources/**/*
+win:
+  icon: resources/icon.ico
+  requestedExecutionLevel: asInvoker
+  target:
+    - target: portable
+      arch:
+        - x64
+portable:
+  requestExecutionLevel: user
+  artifactName: ${productName}-${version}-${arch}.${ext}

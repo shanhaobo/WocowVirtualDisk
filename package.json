@@ -1,0 +1,44 @@
+{
+  "name": "wocow-virtual-disk",
+  "version": "1.2.1",
+  "private": true,
+  "productName": "WocowVirtualDisk",
+  "description": "Windows 虚拟磁盘管理器（支持 VHDX/VHD/ISO 管理、静默预览与离线索引）",
+  "author": "Wocow",
+  "type": "module",
+  "main": "dist-electron/main.cjs",
+  "scripts": {
+    "dev": "npm run build:main && concurrently --kill-others --success first --names vite,electron \"vite\" \"wait-on --timeout 60000 http-get://127.0.0.1:5174/ && cross-env VITE_DEV_SERVER_URL=http://127.0.0.1:5174 electron .\"",
+    "build:helper": "C:\\Windows\\Microsoft.NET\\Framework64\\v4.0.30319\\csc.exe /nologo /target:winexe /optimize+ /platform:x64 /win32icon:resources\\icon.ico /r:System.dll /r:System.Core.dll /r:System.Management.dll /r:System.Web.Extensions.dll /out:resources\\WocowDiskHelper.exe native\\WocowDiskHelper.cs",
+    "build:main": "tsup electron/main.ts electron/preload.ts --tsconfig tsconfig.node.json --format cjs --platform node --target node24 --external electron --external node:sqlite --out-dir dist-electron --clean",
+    "build:renderer": "vite build",
+    "build": "npm run build:helper && npm run build:main && npm run build:renderer",
+    "typecheck": "tsc --noEmit",
+    "test": "node --experimental-transform-types --test tests/core.test.mjs",
+    "pack": "npm run build && electron-builder --dir",
+    "dist": "npm run build && electron-builder --win portable && node -e \"const fs=require('fs');for(const p of ['release/win-unpacked','release/builder-debug.yml','release/builder-effective-config.yaml'])fs.rmSync(p,{recursive:true,force:true})\""
+  },
+  "dependencies": {
+    "lucide-react": "^0.468.0",
+    "react": "^18.3.1",
+    "react-dom": "^18.3.1"
+  },
+  "devDependencies": {
+    "@electron/asar": "^3.4.1",
+    "@types/node": "^24.0.0",
+    "@types/react": "^18.3.18",
+    "@types/react-dom": "^18.3.5",
+    "@vitejs/plugin-react": "^4.7.0",
+    "autoprefixer": "^10.4.21",
+    "concurrently": "^9.2.1",
+    "cross-env": "^10.1.0",
+    "electron": "^43.0.0",
+    "electron-builder": "^26.0.12",
+    "postcss": "^8.5.6",
+    "tailwindcss": "^3.4.17",
+    "tsup": "^8.5.0",
+    "typescript": "~5.9.3",
+    "vite": "~6.4.0",
+    "wait-on": "^9.0.0"
+  }
+}

@@ -1,0 +1,47 @@
+# Whitelist mode: ignore everything by default
+*
+
+# Prune heavy build/dependency/runtime directories
+node_modules/
+dist/
+dist-electron/
+release/
+data/
+
+# Root project files
+!.gitignore
+!README.md
+!index.html
+!package.json
+!package-lock.json
+!electron-builder.yml
+!postcss.config.js
+!tailwind.config.js
+!tsconfig.json
+!tsconfig.node.json
+!vite.config.ts
+
+# Frontend source
+!src/
+!src/**/
+!src/**/*.ts
+!src/**/*.tsx
+!src/**/*.css
+
+# Electron main & preload source
+!electron/
+!electron/**/
+!electron/**/*.ts
+
+# Native Windows C# helper source (compiled WocowDiskHelper.exe stays ignored)
+!native/
+!native/*.cs
+
+# Tests
+!tests/
+!tests/*.mjs
+
+# Icon assets only
+!resources/
+!resources/icon.ico
+!resources/icon.png
