@@ -21,6 +21,11 @@ data/
 !tsconfig.node.json
 !vite.config.ts
 
+# GitHub Actions workflows
+!.github/
+!.github/**/
+!.github/**/*.yml
+
 # Frontend source
 !src/
 !src/**/

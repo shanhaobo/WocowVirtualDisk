@@ -1,0 +1,65 @@
+name: Release Windows Portable EXE
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build-release:
+    name: Build Portable x64 EXE
+    runs-on: windows-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          cache: npm
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Build native C# helper & verify before packaging
+        run: |
+          npm run build:helper
+          npm run typecheck
+          npm test
+
+      - name: Build single portable executable
+        run: npm run dist
+
+      - name: Generate SHA-256 checksum
+        shell: pwsh
+        run: |
+          $exe = Get-ChildItem -Path 'release/WocowVirtualDisk-*-x64.exe' | Select-Object -First 1
+          if (!$exe) { throw 'Portable EXE not found in release/' }
+          $hash = (Get-FileHash -Algorithm SHA256 -LiteralPath $exe.FullName).Hash.ToLowerInvariant()
+          "$hash  $($exe.Name)" | Set-Content -Encoding UTF8 -Path 'release/SHA256SUMS.txt'
+          Get-Content 'release/SHA256SUMS.txt'
+
+      - name: Upload workflow artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: WocowVirtualDisk-Portable-x64
+          path: |
+            release/WocowVirtualDisk-*-x64.exe
+            release/SHA256SUMS.txt
+          if-no-files-found: error
+
+      - name: Publish GitHub Release
+        if: startsWith(github.ref, 'refs/tags/v')
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          $tag = $env:GITHUB_REF_NAME
+          $exe = (Get-ChildItem -Path 'release/WocowVirtualDisk-*-x64.exe' | Select-Object -First 1).FullName
+          $sum = (Resolve-Path 'release/SHA256SUMS.txt').Path
+          gh release create $tag $exe $sum --title "WocowVirtualDisk $tag" --generate-notes
