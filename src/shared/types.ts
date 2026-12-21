@@ -18,12 +18,56 @@ export interface VolumeInfo {
   freeBytes: number
 }
 
+export interface DiskShareConfig {
+  port: number
+  readOnly: boolean
+  username: string
+  password: string
+  autoShareOnMount: boolean
+}
+
+export interface SavedPathShare {
+  id: string
+  name: string
+  rootPath: string
+  port: number
+  readOnly: boolean
+  username: string
+  password: string
+  autoStart: boolean
+}
+
+export interface ActiveShareInfo {
+  id: string
+  name: string
+  rootPath: string
+  diskId?: string
+  port: number
+  readOnly: boolean
+  authEnabled: boolean
+  username: string
+  urls: string[]
+  startedAt: string
+}
+
+export interface StartShareOptions {
+  diskId?: string
+  rootPath?: string
+  name?: string
+  port: number
+  readOnly: boolean
+  username: string
+  password: string
+  autoShareOnMount: boolean
+}
+
 export interface DiskMetadata {
   preferredDriveLetter?: string
   preferredMountPath?: string
   autoMountOnBoot?: boolean
   tags?: string[]
   notes?: string
+  shareConfig?: DiskShareConfig
 }
 
 export interface IndexSummary {
@@ -72,6 +116,8 @@ export interface DiskEntry {
   indexSummary?: IndexSummary
   silentPreviewActive: boolean
   silentPreviewRoot?: string
+  shareConfig?: DiskShareConfig
+  activeShare?: ActiveShareInfo
   lastModifiedMs?: number
 }
 
@@ -86,6 +132,7 @@ export interface AppConfig {
   minimizeToTray: boolean
   closeBehavior: CloseBehavior
   startWithWindows: boolean
+  customShares: SavedPathShare[]
 }
 
 export interface HelperStatus {
@@ -267,6 +314,7 @@ export interface AppSnapshot {
   dataDir: string
   defaultCreateDir: string
   activeIndexJobs: IndexProgress[]
+  activeShares: ActiveShareInfo[]
 }
 
 export const DEFAULT_IGNORE_PATTERNS = [
@@ -289,6 +337,7 @@ export function createDefaultConfig(): AppConfig {
     minimizeToTray: true,
     closeBehavior: 'ask',
     startWithWindows: false,
+    customShares: [],
   }
 }
 

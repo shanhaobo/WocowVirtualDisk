@@ -4,9 +4,10 @@
 # Prune heavy build/dependency/runtime directories
 node_modules/
 dist/
-dist-electron/
 release/
 data/
+src-tauri/target/
+src-tauri/gen/
 
 # Root project files
 !.gitignore
@@ -14,11 +15,9 @@ data/
 !index.html
 !package.json
 !package-lock.json
-!electron-builder.yml
 !postcss.config.js
 !tailwind.config.js
 !tsconfig.json
-!tsconfig.node.json
 !vite.config.ts
 
 # GitHub Actions workflows
@@ -33,18 +32,20 @@ data/
 !src/**/*.tsx
 !src/**/*.css
 
-# Electron main & preload source
-!electron/
-!electron/**/
-!electron/**/*.ts
+# Tauri v2 Rust backend source
+!src-tauri/
+!src-tauri/Cargo.toml
+!src-tauri/Cargo.lock
+!src-tauri/build.rs
+!src-tauri/tauri.conf.json
+!src-tauri/capabilities/
+!src-tauri/capabilities/*.json
+!src-tauri/src/
+!src-tauri/src/**/*.rs
 
 # Native Windows C# helper source (compiled WocowDiskHelper.exe stays ignored)
 !native/
 !native/*.cs
-
-# Tests
-!tests/
-!tests/*.mjs
 
 # Icon assets only
 !resources/

@@ -1,4 +1,5 @@
 import type {
+  ActiveShareInfo,
   AppConfig,
   AppSnapshot,
   BrowseResult,
@@ -16,6 +17,7 @@ import type {
   PreviewSourceMode,
   RenameDiskOptions,
   ResizeDiskOptions,
+  StartShareOptions,
   TransferOptions,
   TransferProgress,
 } from './types'
@@ -71,6 +73,11 @@ export interface WvdApi {
   startTransfer(options: TransferOptions): Promise<string>
   cancelTransfer(): Promise<void>
   getTransferProgress(): Promise<TransferProgress | null>
+
+  // Built-in HTTP / WebDAV LAN sharing (virtual disks, local drives, or any folder)
+  startShare(options: StartShareOptions): Promise<ActiveShareInfo>
+  stopShare(shareId: string): Promise<void>
+  removeSavedShare(shareId: string): Promise<void>
 
   // Events
   onSnapshotUpdated(cb: (snapshot: AppSnapshot) => void): () => void

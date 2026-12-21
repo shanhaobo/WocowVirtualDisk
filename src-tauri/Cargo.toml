@@ -1,0 +1,45 @@
+[package]
+name = "wocow-virtual-disk"
+version = "2.1.0"
+description = "Windows 虚拟磁盘管理器（支持 VHDX/VHD/ISO 管理、静默预览与离线索引）"
+authors = ["Wocow"]
+edition = "2021"
+
+[lib]
+name = "wocow_virtual_disk_lib"
+crate-type = ["staticlib", "cdylib", "rlib"]
+
+[[bin]]
+name = "WocowVirtualDisk"
+path = "src/main.rs"
+
+[build-dependencies]
+tauri-build = { version = "2", features = [] }
+
+[dependencies]
+tauri = { version = "2", features = ["tray-icon", "image-png", "image-ico"] }
+tauri-plugin-single-instance = "2"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tokio = { version = "1", features = ["rt-multi-thread", "sync", "time", "macros", "process", "io-util", "net"] }
+rusqlite = { version = "0.32", features = ["bundled"] }
+uuid = { version = "1", features = ["v4"] }
+chrono = { version = "0.4", features = ["clock"] }
+base64 = "0.22"
+notify = "6"
+rfd = "0.15"
+winreg = "0.52"
+sys-locale = "0.3"
+dirs = "5"
+hyper = { version = "1", features = ["http1", "server"] }
+hyper-util = { version = "0.1", features = ["tokio"] }
+http-body-util = "0.1"
+bytes = "1"
+local-ip-address = "0.6"
+
+[profile.release]
+panic = "abort"
+codegen-units = 1
+lto = true
+opt-level = "s"
+strip = true
