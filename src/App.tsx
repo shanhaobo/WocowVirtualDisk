@@ -35,6 +35,7 @@ import { formatBytes, formatPercent } from './shared/format'
 import { LANGUAGE_LIST, resolveLocale, t } from './shared/i18n'
 import {
   normalizeDiskId,
+  shareLabel,
   type AppSnapshot,
   type CreateDiskOptions,
   type DiskEntry,
@@ -57,7 +58,7 @@ export default function App() {
   const [showCreate, setShowCreate] = useState(false)
   const [showSettings, setShowSettings] = useState(false)
   const [showShareModal, setShowShareModal] = useState(false)
-  const [shareModalInitDisk, setShareModalInitDisk] = useState<DiskEntry | null>(null)
+  const [shareModalDiskId, setShareModalDiskId] = useState<string | null>(null)
   const [showTransfer, setShowTransfer] = useState(false)
   const [transferInitSrc, setTransferInitSrc] = useState('')
   const [transferRunning, setTransferRunning] = useState(false)
@@ -535,13 +536,7 @@ export default function App() {
           <button
             type="button"
             onClick={() => {
-              const initDisk =
-                selectedDisk?.attached &&
-                !selectedDisk.silentPreviewActive &&
-                (selectedDisk.primaryDriveLetter || selectedDisk.mountPaths.length > 0)
-                  ? selectedDisk
-                  : null
-              setShareModalInitDisk(initDisk)
+              setShareModalDiskId(null)
               setShowShareModal(true)
             }}
             className={`fluent-btn-secondary relative ${
@@ -785,10 +780,10 @@ export default function App() {
                       <div className="flex items-center gap-1">
                         {disk.activeShare && (
                           <span
-                            title={tr('shareBadgeActive', { port: disk.activeShare.port })}
+                            title={shareLabel(disk.activeShare)}
                             className="inline-flex items-center gap-0.5 px-1 py-0.5 rounded bg-sky-100 text-sky-700 dark:bg-sky-950 dark:text-sky-300 font-mono text-[9px] font-semibold"
                           >
-                            <Share2 className="w-2.5 h-2.5" />:{disk.activeShare.port}
+                            <Share2 className="w-2.5 h-2.5" /> {shareLabel(disk.activeShare)}
                           </span>
                         )}
                         {disk.autoMountOnBoot && (
@@ -854,14 +849,14 @@ export default function App() {
                         <button
                           type="button"
                           onClick={() => {
-                            setShareModalInitDisk(selectedDisk)
+                            setShareModalDiskId(selectedDisk.id)
                             setShowShareModal(true)
                           }}
                           className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[10px] font-semibold bg-sky-100 text-sky-700 hover:bg-sky-200 dark:bg-sky-950 dark:text-sky-300 transition"
                           title={selectedDisk.activeShare.urls[0]}
                         >
                           <Share2 className="w-3 h-3" />
-                          {tr('shareBadgeActive', { port: selectedDisk.activeShare.port })}
+                          {shareLabel(selectedDisk.activeShare)}
                         </button>
                       )}
                       {selectedDisk.mountPaths.map(mp => (
@@ -1080,7 +1075,7 @@ export default function App() {
                           <button
                             type="button"
                             onClick={() => {
-                              setShareModalInitDisk(selectedDisk)
+                              setShareModalDiskId(selectedDisk.id)
                               setShowShareModal(true)
                             }}
                             className={
@@ -1091,7 +1086,7 @@ export default function App() {
                           >
                             <Share2 className="w-3.5 h-3.5 text-sky-500" />
                             {selectedDisk.activeShare
-                              ? tr('shareBadgeActive', { port: selectedDisk.activeShare.port })
+                              ? shareLabel(selectedDisk.activeShare)
                               : tr('shareBtn')}
                           </button>
                         </>
@@ -1397,7 +1392,7 @@ export default function App() {
 
       {showShareModal && (
         <ShareDiskModal
-          initialDisk={shareModalInitDisk}
+          initialDisk={shareModalDiskId ? disks.find(d => d.id === shareModalDiskId) ?? null : null}
           allDisks={disks}
           activeShares={snapshot?.activeShares ?? []}
           savedShares={config?.customShares ?? []}

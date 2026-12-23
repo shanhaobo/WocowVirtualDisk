@@ -63,7 +63,7 @@ impl AppState {
         {
             return;
         }
-        self.share_service.stop_all();
+        self.share_service.stop_all().await;
         self.transfer_service.cancel();
         self.disk_manager.stop_all_silent_previews().await;
         self.disk_manager.dispose_watchers();
@@ -712,9 +712,10 @@ pub async fn share_start(
     state: State<'_, Arc<AppState>>,
     options: StartShareOptions,
 ) -> Result<ActiveShareInfo, String> {
-    let info = state.disk_manager.start_share(options).await?;
+    let result = state.disk_manager.start_share(options).await;
+    if result.is_err() { state.disk_manager.sync_active_shares_into_cache(); }
     state.broadcast_snapshot(&app);
-    Ok(info)
+    result
 }
 
 #[tauri::command]
@@ -723,7 +724,7 @@ pub async fn share_stop(
     state: State<'_, Arc<AppState>>,
     share_id: String,
 ) -> Result<(), String> {
-    state.disk_manager.stop_share(&share_id);
+    state.disk_manager.stop_share(&share_id).await?;
     state.broadcast_snapshot(&app);
     Ok(())
 }
@@ -734,7 +735,7 @@ pub async fn share_remove_saved(
     state: State<'_, Arc<AppState>>,
     share_id: String,
 ) -> Result<(), String> {
-    state.disk_manager.remove_saved_share(&share_id);
+    state.disk_manager.remove_saved_share(&share_id).await?;
     state.broadcast_snapshot(&app);
     Ok(())
 }

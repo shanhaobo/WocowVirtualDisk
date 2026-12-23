@@ -18,7 +18,12 @@ export interface VolumeInfo {
   freeBytes: number
 }
 
-export interface DiskShareConfig {
+export interface ShareProtocols {
+  webdav?: boolean
+  smbName?: string
+}
+
+export interface DiskShareConfig extends ShareProtocols {
   port: number
   readOnly: boolean
   username: string
@@ -26,7 +31,7 @@ export interface DiskShareConfig {
   autoShareOnMount: boolean
 }
 
-export interface SavedPathShare {
+export interface SavedPathShare extends ShareProtocols {
   id: string
   name: string
   rootPath: string
@@ -37,7 +42,7 @@ export interface SavedPathShare {
   autoStart: boolean
 }
 
-export interface ActiveShareInfo {
+export interface ActiveShareInfo extends ShareProtocols {
   id: string
   name: string
   rootPath: string
@@ -46,11 +51,12 @@ export interface ActiveShareInfo {
   readOnly: boolean
   authEnabled: boolean
   username: string
+  smbAccount?: string
   urls: string[]
   startedAt: string
 }
 
-export interface StartShareOptions {
+export interface StartShareOptions extends ShareProtocols {
   diskId?: string
   rootPath?: string
   name?: string
@@ -343,4 +349,8 @@ export function createDefaultConfig(): AppConfig {
 
 export function normalizeDiskId(filePath: string): string {
   return filePath.trim().replace(/\//g, '\\').replace(/\\+$/, '').toLowerCase()
+}
+
+export function shareLabel(share: ActiveShareInfo): string {
+  return [share.smbName && 'SMB', share.webdav !== false && 'WebDAV :' + share.port].filter(Boolean).join(' + ')
 }

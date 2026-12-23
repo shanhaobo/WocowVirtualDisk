@@ -6,6 +6,7 @@ pub mod models;
 pub mod paths;
 pub mod preview_service;
 pub mod share_service;
+mod smb;
 pub mod store;
 pub mod transfer_service;
 pub mod tray;

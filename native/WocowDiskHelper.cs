@@ -1745,6 +1745,162 @@ namespace WocowVirtualDisk {
         }
     }
 
+    // One elevated process owns one temporary share. The parent holds the pipe
+    // open for the entire lease, including when minimized to the tray.
+    internal static class SmbLease {
+        private const string Namespace = @"root\Microsoft\Windows\SMB";
+        private const string MarkerPrefix = "WocowVirtualDisk ";
+
+        [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)]
+        private struct WIN32_FIND_DATAW {
+            public uint dwFileAttributes;
+            public System.Runtime.InteropServices.ComTypes.FILETIME ftCreationTime;
+            public System.Runtime.InteropServices.ComTypes.FILETIME ftLastAccessTime;
+            public System.Runtime.InteropServices.ComTypes.FILETIME ftLastWriteTime;
+            public uint nFileSizeHigh;
+            public uint nFileSizeLow;
+            public uint dwReserved0;
+            public uint dwReserved1;
+            [MarshalAs(UnmanagedType.ByValTStr, SizeConst = 260)]
+            public string cFileName;
+            [MarshalAs(UnmanagedType.ByValTStr, SizeConst = 14)]
+            public string cAlternateFileName;
+        }
+
+        [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+        private static extern IntPtr FindFirstFileW(string lpFileName, out WIN32_FIND_DATAW lpFindFileData);
+
+        [DllImport("kernel32.dll", SetLastError = true)]
+        private static extern bool FindClose(IntPtr hFindFile);
+
+        [DllImport("netapi32.dll", CharSet = CharSet.Unicode)]
+        private static extern int NetShareDel(string servername, string netname, int reserved);
+
+        private static string Decode(string value) {
+            return Encoding.UTF8.GetString(Convert.FromBase64String(value));
+        }
+
+        private static bool PipeExists(string pipeShortName) {
+            WIN32_FIND_DATAW data;
+            IntPtr h = FindFirstFileW(@"\\.\pipe\" + pipeShortName, out data);
+            if (h == IntPtr.Zero || h == new IntPtr(-1)) return false;
+            FindClose(h);
+            return true;
+        }
+
+        private static void ForceDeleteEntry(ManagementObject entry, string name) {
+            var delOpts = new DeleteOptions();
+            delOpts.Context.Add("Force", true);
+            try {
+                entry.Delete(delOpts);
+            } catch {
+                int err = NetShareDel(null, name, 0);
+                if (err != 0 && err != 2310) throw new Win32Exception(err);
+            }
+        }
+
+        private static void CleanupOrCheckConflict(ManagementClass cls, string name) {
+            using (var shares = cls.GetInstances()) {
+                foreach (ManagementObject entry in shares) {
+                    using (entry) {
+                        string existingName = entry["Name"] as string;
+                        if (!String.Equals(existingName, name, StringComparison.OrdinalIgnoreCase)) continue;
+                        string desc = (entry["Description"] as string) ?? "";
+                        bool isTemp = Convert.ToBoolean(entry["Temporary"]);
+                        if (isTemp && desc.StartsWith(MarkerPrefix, StringComparison.Ordinal)) {
+                            string oldId = desc.Substring(MarkerPrefix.Length).Trim();
+                            Guid parsed;
+                            if (Guid.TryParse(oldId, out parsed) && !PipeExists("WVD-SMB-" + parsed.ToString("D"))) {
+                                ForceDeleteEntry(entry, existingName);
+                                continue;
+                            }
+                        }
+                        throw new InvalidOperationException("SMB 共享名 \"" + name + "\" 已被其他共享占用，请更换共享名。");
+                    }
+                }
+            }
+        }
+
+        private static void Create(string name, string path, string account, bool readOnly, string marker) {
+            if (String.IsNullOrWhiteSpace(name) || name.Length > 80 || name.EndsWith("$") ||
+                name.EndsWith(".") || name != name.Trim() || Regex.IsMatch(name, @"[\\/:*?""<>|,;+=\[\]\x00-\x1f]"))
+                throw new ArgumentException("Invalid SMB share name.");
+            if (!Regex.IsMatch(path, @"^[a-zA-Z]:\\") || !Directory.Exists(path) ||
+                new DriveInfo(path.Substring(0, 1)).DriveType == DriveType.Network)
+                throw new ArgumentException("SMB requires a local drive or directory.");
+            using (var cls = new ManagementClass(Namespace, "MSFT_SmbShare", null)) {
+                CleanupOrCheckConflict(cls, name);
+                using (var input = cls.GetMethodParameters("CreateShare")) {
+                    input["Name"] = name;
+                    input["Path"] = Path.GetFullPath(path);
+                    input["Description"] = marker;
+                    input["Temporary"] = true;
+                    input[readOnly ? "ReadAccess" : "ChangeAccess"] = new string[] { account };
+                    using (var result = cls.InvokeMethod("CreateShare", input, null)) {
+                        uint status = Convert.ToUInt32(result["ReturnValue"]);
+                        if (status != 0) throw new Win32Exception(unchecked((int)status));
+                    }
+                }
+            }
+        }
+
+        private static void Remove(string name, string marker) {
+            using (var cls = new ManagementClass(Namespace, "MSFT_SmbShare", null))
+            using (var shares = cls.GetInstances()) {
+                foreach (ManagementObject entry in shares) {
+                    using (entry) {
+                        if (!String.Equals((string)entry["Name"], name, StringComparison.OrdinalIgnoreCase) ||
+                            !String.Equals((string)entry["Description"], marker, StringComparison.Ordinal) ||
+                            !Convert.ToBoolean(entry["Temporary"])) continue;
+                        ForceDeleteEntry(entry, name);
+                        return;
+                    }
+                }
+            }
+        }
+
+        public static int Run(Dictionary<string, string> opts) {
+            string id = Guid.Parse(opts["smb-lease"]).ToString("D");
+            string marker = MarkerPrefix + id;
+            using (var pipe = new NamedPipeClientStream(".", "WVD-SMB-" + id, PipeDirection.InOut,
+                    PipeOptions.None, TokenImpersonationLevel.Identification)) {
+                pipe.Connect(10000);
+                using (var writer = new StreamWriter(pipe, new UTF8Encoding(false))) {
+                    writer.AutoFlush = true;
+                    string name = Decode(opts["share-name"]);
+                    string account = Decode(opts["caller"]);
+                    bool created = false;
+                    try {
+                        Create(name, Decode(opts["share-path"]), account, opts["mode"] != "change", marker);
+                        created = true;
+                        writer.WriteLine("OK " + account);
+                        // Only a stop signal is accepted. Never execute commands from the pipe.
+                        while (pipe.ReadByte() >= 0) {
+                            try {
+                                Remove(name, marker);
+                                created = false;
+                                writer.WriteLine("OK");
+                                return 0;
+                            } catch (Exception e) {
+                                writer.WriteLine("ERROR " + e.Message.Replace('\n', ' '));
+                            }
+                        }
+                    } catch (Exception e) {
+                        if (!created && pipe.IsConnected) {
+                            try { writer.WriteLine("ERROR " + e.Message.Replace('\n', ' ')); } catch { }
+                        }
+                        return 1;
+                    } finally {
+                        if (created) {
+                            try { Remove(name, marker); } catch { }
+                        }
+                    }
+                }
+            }
+            return 0;
+        }
+    }
+
     internal static class Program {
         private static readonly UTF8Encoding Utf8NoBom = new UTF8Encoding(false);
 
@@ -1878,6 +2034,10 @@ namespace WocowVirtualDisk {
                             sb.Append(a);
                         }
                     }
+                    if (args[1] == "--smb-lease") {
+                        // Capture the interactive identity before UAC (which may use another account).
+                        sb.Append(" --caller ").Append(Convert.ToBase64String(Encoding.UTF8.GetBytes(WindowsIdentity.GetCurrent().Name)));
+                    }
                     var psi = new ProcessStartInfo {
                         FileName = Assembly.GetExecutingAssembly().Location,
                         Arguments = sb.ToString(),
@@ -1899,6 +2059,7 @@ namespace WocowVirtualDisk {
             string outPath = GetArg(opts, "out", "");
 
             try {
+                if (opts.ContainsKey("smb-lease")) return SmbLease.Run(opts);
                 if (opts.ContainsKey("daemon")) {
                     return RunDaemon(opts);
                 }

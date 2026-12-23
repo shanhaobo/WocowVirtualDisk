@@ -25,7 +25,6 @@ use std::time::UNIX_EPOCH;
 use tokio::fs::File;
 use tokio::io::{AsyncRead, AsyncSeekExt, AsyncWriteExt};
 use tokio::net::TcpListener;
-use tokio::sync::oneshot;
 use uuid::Uuid;
 
 type RespBody = BoxBody<Bytes, std::io::Error>;
@@ -39,72 +38,112 @@ struct ShareContext {
     password: String,
 }
 
+struct WebDav {
+    port: u16,
+    context: Arc<RwLock<Arc<ShareContext>>>,
+    task: tokio::task::JoinHandle<()>,
+}
+
+impl Drop for WebDav {
+    fn drop(&mut self) {
+        self.task.abort();
+    }
+}
+
+impl WebDav {
+    fn serve(listener: TcpListener, port: u16, ctx: Arc<ShareContext>) -> Self {
+        let context = Arc::new(RwLock::new(ctx));
+        let shared = context.clone();
+        let task = tokio::spawn(async move {
+            let mut connections = tokio::task::JoinSet::new();
+            loop {
+                tokio::select! {
+                    Some(_) = connections.join_next(), if !connections.is_empty() => {}
+                    accepted = listener.accept() => {
+                        let Ok((stream, _)) = accepted else { continue };
+                        let current = shared.clone();
+                        connections.spawn(async move {
+                            let svc = service_fn(move |req| {
+                                let ctx = current.read().unwrap().clone();
+                                async move { Ok::<_, std::convert::Infallible>(handle_request(req, ctx).await) }
+                            });
+                            let _ = http1::Builder::new().keep_alive(true)
+                                .serve_connection(TokioIo::new(stream), svc).await;
+                        });
+                    }
+                }
+            }
+        });
+        Self {
+            port,
+            context,
+            task,
+        }
+    }
+}
+
+#[derive(Default)]
 struct RunningShare {
-    info: ActiveShareInfo,
-    shutdown_tx: Option<oneshot::Sender<()>>,
+    dav: Option<WebDav>,
+    smb: Option<crate::smb::SmbLease>,
 }
 
 pub struct ShareService {
-    active: RwLock<HashMap<String, RunningShare>>,
+    // Snapshots stay synchronous while UAC and network operations run.
+    active: RwLock<HashMap<String, ActiveShareInfo>>,
+    running: tokio::sync::Mutex<HashMap<String, RunningShare>>,
 }
 
 impl ShareService {
     pub fn new() -> Self {
         Self {
             active: RwLock::new(HashMap::new()),
+            running: tokio::sync::Mutex::new(HashMap::new()),
         }
     }
 
     pub fn get_active_share(&self, disk_id: &str) -> Option<ActiveShareInfo> {
-        let key = normalize_disk_id(disk_id);
         self.active
             .read()
             .unwrap()
-            .get(&key)
-            .map(|r| r.info.clone())
+            .get(&normalize_disk_id(disk_id))
+            .cloned()
     }
 
     pub fn get_all_active(&self) -> HashMap<String, ActiveShareInfo> {
-        self.active
-            .read()
-            .unwrap()
-            .iter()
-            .map(|(k, v)| (k.clone(), v.info.clone()))
-            .collect()
-    }
-
-    pub fn stop_share(&self, disk_id: &str) -> bool {
-        let key = normalize_disk_id(disk_id);
-        let removed = self.active.write().unwrap().remove(&key);
-        if let Some(mut running) = removed {
-            if let Some(tx) = running.shutdown_tx.take() {
-                let _ = tx.send(());
-            }
-            true
-        } else {
-            false
-        }
-    }
-
-    pub fn stop_all(&self) {
-        let mut guard = self.active.write().unwrap();
-        for (_, mut running) in guard.drain() {
-            if let Some(tx) = running.shutdown_tx.take() {
-                let _ = tx.send(());
-            }
-        }
+        self.active.read().unwrap().clone()
     }
 
     pub fn get_all_active_list(&self) -> Vec<ActiveShareInfo> {
-        let mut list: Vec<ActiveShareInfo> = self
-            .active
-            .read()
-            .unwrap()
-            .values()
-            .map(|v| v.info.clone())
-            .collect();
+        let mut list: Vec<_> = self.active.read().unwrap().values().cloned().collect();
         list.sort_by_key(|s| s.port);
         list
+    }
+
+    pub async fn stop_share(&self, disk_id: &str) -> Result<(), String> {
+        let key = normalize_disk_id(disk_id);
+        let mut running = self.running.lock().await;
+        if let Some(smb) = running.get_mut(&key).and_then(|r| r.smb.as_mut()) {
+            smb.stop().await?;
+        }
+        if let Some(mut dav) = running.remove(&key).and_then(|r| r.dav) {
+            dav.task.abort();
+            let _ = (&mut dav.task).await;
+        }
+        self.active.write().unwrap().remove(&key);
+        Ok(())
+    }
+
+    pub async fn stop_all(&self) {
+        let mut running = self.running.lock().await;
+        for (_, mut entry) in running.drain() {
+            if let Some(ref mut smb) = entry.smb {
+                if let Err(e) = smb.stop().await {
+                    eprintln!("SMB shutdown: {e}");
+                }
+            }
+        }
+        self.active.write().unwrap().clear();
     }
 
     pub async fn start_share(
@@ -117,51 +156,133 @@ impl ShareService {
         read_only: bool,
         username: String,
         password: String,
+        protocols: crate::models::ShareProtocols,
+        auto_port: bool,
     ) -> Result<ActiveShareInfo, String> {
         let key = normalize_disk_id(&share_id);
-
-        // Stop any existing share on this id first so the port is freed before re-binding
-        self.stop_share(&key);
-
         let root_dir = PathBuf::from(&root_path);
-        if !root_dir.exists() {
+        if !root_dir.is_dir() {
             return Err(format!("共享根目录不可访问: {root_path}"));
         }
+        if !protocols.webdav && protocols.smb_name.is_none() {
+            return Err("请选择 SMB 或 WebDAV".into());
+        }
+        if let Some(name) = &protocols.smb_name {
+            crate::smb::validate_name(name)?;
+        }
 
-        let bind_addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), port);
-        let listener = TcpListener::bind(bind_addr).await.map_err(|e| {
-            if port == 0 {
-                format!("无法绑定可用网络端口: {e}")
+        let mut running = self.running.lock().await;
+        let previous = self.get_active_share(&key);
+        let existing_port = running
+            .get(&key)
+            .and_then(|r| r.dav.as_ref())
+            .map(|d| d.port);
+        // Reserve the HTTP port before changing either protocol. Reuse the live
+        // listener when enabling SMB so existing downloads can finish.
+        let listener = if protocols.webdav && existing_port != Some(port) {
+            let address = if cfg!(test) {
+                Ipv4Addr::LOCALHOST
             } else {
-                format!("端口 {port} 已被占用或无权绑定: {e}")
-            }
-        })?;
-        let actual_port = listener
-            .local_addr()
-            .map_err(|e| format!("无法获取监听端口: {e}"))?
-            .port();
+                Ipv4Addr::UNSPECIFIED
+            };
+            let bind = |p| TcpListener::bind(SocketAddr::new(IpAddr::V4(address), p));
+            let socket = match bind(port).await {
+                Ok(s) => s,
+                Err(e) if auto_port && port != 0 && e.kind() == std::io::ErrorKind::AddrInUse => {
+                    bind(0).await.map_err(|e| e.to_string())?
+                }
+                Err(e) => return Err(format!("WebDAV 端口 {port}: {e}")),
+            };
+            let actual = socket.local_addr().map_err(|e| e.to_string())?.port();
+            Some((socket, actual))
+        } else {
+            None
+        };
 
+        let same_name = previous
+            .as_ref()
+            .and_then(|p| p.protocols.smb_name.as_ref())
+            .zip(protocols.smb_name.as_ref())
+            .is_some_and(|(a, b)| a.to_lowercase() == b.to_lowercase());
+        let reuse_smb = same_name
+            && previous
+                .as_ref()
+                .is_some_and(|p| p.read_only == read_only && p.root_path == root_path);
+        if !reuse_smb {
+            // For a rename, provision the new name before releasing the old one.
+            let mut next = match &protocols.smb_name {
+                Some(name) if !same_name => {
+                    Some(crate::smb::SmbLease::start(name, &root_path, read_only).await?)
+                }
+                _ => None,
+            };
+            if let Some(old) = running.get_mut(&key).and_then(|r| r.smb.as_mut()) {
+                old.stop().await?;
+            }
+            if same_name {
+                // Windows requires a unique share name. Reflect a failed permission
+                // change accurately, retaining any independently running WebDAV.
+                running.get_mut(&key).unwrap().smb = None;
+                let name = protocols.smb_name.as_deref().unwrap();
+                match crate::smb::SmbLease::start(name, &root_path, read_only).await {
+                    Ok(lease) => next = Some(lease),
+                    Err(e) => {
+                        let mut active = self.active.write().unwrap();
+                        if existing_port.is_none() {
+                            active.remove(&key);
+                            running.remove(&key);
+                        } else if let Some(info) = active.get_mut(&key) {
+                            info.protocols.smb_name = None;
+                            info.smb_account = None;
+                            info.urls.retain(|u| u.starts_with("http://"));
+                        }
+                        return Err(e);
+                    }
+                }
+            }
+            running.entry(key.clone()).or_default().smb = next;
+        }
+        let current = running.entry(key.clone()).or_default();
         let clean_user = if username.trim().is_empty() {
             "wocow".to_string()
         } else {
             username.trim().to_string()
         };
-        let auth_enabled = !password.is_empty();
-
-        let ctx = Arc::new(ShareContext {
-            disk_name: display_name.clone(),
-            root_dir,
-            read_only,
-            username: clean_user.clone(),
-            password,
-        });
-
-        let urls = build_share_urls(actual_port);
+        let auth_enabled = protocols.webdav && !password.is_empty();
+        if protocols.webdav {
+            let ctx = Arc::new(ShareContext {
+                disk_name: display_name.clone(),
+                root_dir,
+                read_only,
+                username: clean_user.clone(),
+                password,
+            });
+            if let Some((socket, actual)) = listener {
+                current.dav = Some(WebDav::serve(socket, actual, ctx));
+            } else if let Some(dav) = &current.dav {
+                *dav.context.write().unwrap() = ctx;
+            }
+        } else {
+            if let Some(mut dav) = current.dav.take() {
+                dav.task.abort();
+                let _ = (&mut dav.task).await;
+            }
+        }
+        let actual_port = current.dav.as_ref().map_or(port, |d| d.port);
+        let mut urls = Vec::new();
+        if let Some(name) = &protocols.smb_name {
+            urls.extend(build_smb_urls(name));
+        }
+        if protocols.webdav {
+            urls.extend(build_share_urls(actual_port));
+        }
         let info = ActiveShareInfo {
             id: key.clone(),
             name: display_name,
             root_path,
             disk_id,
+            protocols,
+            smb_account: current.smb.as_ref().map(|s| s.account.clone()),
             port: actual_port,
             read_only,
             auth_enabled,
@@ -169,56 +290,107 @@ impl ShareService {
             urls,
             started_at: Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
         };
-
-        let (shutdown_tx, mut shutdown_rx) = oneshot::channel::<()>();
-
-        tokio::spawn(async move {
-            loop {
-                tokio::select! {
-                    _ = &mut shutdown_rx => {
-                        break;
-                    }
-                    accepted = listener.accept() => {
-                        let Ok((stream, _peer)) = accepted else {
-                            continue;
-                        };
-                        let ctx_clone = ctx.clone();
-                        tokio::spawn(async move {
-                            let io = TokioIo::new(stream);
-                            let svc = service_fn(move |req| {
-                                let ctx_inner = ctx_clone.clone();
-                                async move { Ok::<_, std::convert::Infallible>(handle_request(req, ctx_inner).await) }
-                            });
-                            let _ = http1::Builder::new()
-                                .keep_alive(true)
-                                .serve_connection(io, svc)
-                                .await;
-                        });
-                    }
-                }
-            }
-        });
-
-        self.active.write().unwrap().insert(
-            key,
-            RunningShare {
-                info: info.clone(),
-                shutdown_tx: Some(shutdown_tx),
-            },
-        );
-
+        self.active.write().unwrap().insert(key, info.clone());
         Ok(info)
     }
 }
 
+fn load_adapter_driver_descriptions() -> HashMap<String, String> {
+    let mut map = HashMap::new();
+    #[cfg(target_os = "windows")]
+    {
+        use winreg::enums::HKEY_LOCAL_MACHINE;
+        use winreg::RegKey;
+
+        let hklm = RegKey::predef(HKEY_LOCAL_MACHINE);
+        let class_path =
+            r"SYSTEM\CurrentControlSet\Control\Class\{4d36e972-e325-11ce-bfc1-08002be10318}";
+        let net_base =
+            r"SYSTEM\CurrentControlSet\Control\Network\{4D36E972-E325-11CE-BFC1-08002BE10318}";
+        if let Ok(class_key) = hklm.open_subkey(class_path) {
+            for sub in class_key.enum_keys().flatten() {
+                let Ok(adapter_key) = class_key.open_subkey(&sub) else {
+                    continue;
+                };
+                let Ok(cfg_id) = adapter_key.get_value::<String, _>("NetCfgInstanceId") else {
+                    continue;
+                };
+                let driver_desc = adapter_key
+                    .get_value::<String, _>("DriverDesc")
+                    .unwrap_or_default();
+                let conn_path = format!(r"{net_base}\{cfg_id}\Connection");
+                if let Ok(conn_key) = hklm.open_subkey(&conn_path) {
+                    if let Ok(alias) = conn_key.get_value::<String, _>("Name") {
+                        map.insert(alias.to_lowercase(), driver_desc.to_lowercase());
+                    }
+                }
+            }
+        }
+    }
+    map
+}
+
+fn is_virtual_or_tunnel_adapter(iface_name: &str, driver_desc: &str, ip: Ipv4Addr) -> bool {
+    let oct = ip.octets();
+    if oct[0] == 198 && (oct[1] == 18 || oct[1] == 19) {
+        return true;
+    }
+    let combined = format!("{} {}", iface_name.to_lowercase(), driver_desc.to_lowercase());
+    const VIRTUAL_KEYWORDS: &[&str] = &[
+        "vmware",
+        "vmnet",
+        "virtualbox",
+        "vbox",
+        "hyper-v",
+        "vethernet",
+        "vswitch",
+        "wsl",
+        "docker",
+        "wintun",
+        "tap-windows",
+        "singbox",
+        "clash",
+        "mihomo",
+        "loopback",
+        "npcap",
+        "wan miniport",
+        "kernel debug",
+    ];
+    VIRTUAL_KEYWORDS.iter().any(|kw| combined.contains(kw))
+}
+
+fn primary_outbound_ipv4() -> Option<Ipv4Addr> {
+    let sock = std::net::UdpSocket::bind((Ipv4Addr::UNSPECIFIED, 0)).ok()?;
+    sock.connect((Ipv4Addr::new(8, 8, 8, 8), 80)).ok()?;
+    match sock.local_addr().ok()?.ip() {
+        IpAddr::V4(v4) if !v4.is_loopback() && !v4.is_link_local() && !v4.is_unspecified() => {
+            Some(v4)
+        }
+        _ => None,
+    }
+}
+
 pub fn discover_lan_ipv4s() -> Vec<Ipv4Addr> {
+    let driver_map = load_adapter_driver_descriptions();
+    let primary_ip = primary_outbound_ipv4();
     let mut private_ips = Vec::new();
     let mut other_ips = Vec::new();
+    let mut virtual_fallback_ips = Vec::new();
 
     if let Ok(ifaces) = local_ip_address::list_afinet_netifas() {
-        for (_name, ip) in ifaces {
+        for (name, ip) in ifaces {
             if let IpAddr::V4(v4) = ip {
                 if v4.is_loopback() || v4.is_link_local() || v4.is_unspecified() {
+                    continue;
+                }
+                let desc = driver_map
+                    .get(&name.to_lowercase())
+                    .map(String::as_str)
+                    .unwrap_or("");
+                if is_virtual_or_tunnel_adapter(&name, desc, v4) {
+                    if v4.is_private() && !virtual_fallback_ips.contains(&v4) {
+                        virtual_fallback_ips.push(v4);
+                    }
                     continue;
                 }
                 if v4.is_private() {
@@ -232,8 +404,8 @@ pub fn discover_lan_ipv4s() -> Vec<Ipv4Addr> {
         }
     }
 
-    // Prefer 192.168.* first, then 10.*, then 172.16-31.*
-    private_ips.sort_by_key(|ip| {
+    let sort_key = |ip: &Ipv4Addr| {
+        let is_primary = if Some(*ip) == primary_ip { 0 } else { 1 };
         let oct = ip.octets();
         let rank = match oct[0] {
             192 => 0,
@@ -241,10 +413,28 @@ pub fn discover_lan_ipv4s() -> Vec<Ipv4Addr> {
             172 => 2,
             _ => 3,
         };
-        (rank, oct)
-    });
+        (is_primary, rank, oct)
+    };
+
+    private_ips.sort_by_key(sort_key);
+    if private_ips.is_empty() && other_ips.is_empty() {
+        virtual_fallback_ips.sort_by_key(sort_key);
+        return virtual_fallback_ips;
+    }
     private_ips.extend(other_ips);
     private_ips
+}
+
+fn build_smb_urls(name: &str) -> Vec<String> {
+    let host = std::env::var("COMPUTERNAME").unwrap_or_else(|_| "localhost".into());
+    let mut urls = vec![format!(r"\\{host}\{name}")];
+    for ip in discover_lan_ipv4s() {
+        let candidate = format!(r"\\{ip}\{name}");
+        if !urls.iter().any(|u| u.eq_ignore_ascii_case(&candidate)) {
+            urls.push(candidate);
+        }
+    }
+    urls
 }
 
 fn build_share_urls(port: u16) -> Vec<String> {
@@ -1377,6 +1567,8 @@ mod tests {
                 true,
                 "wocow".to_string(),
                 "secret123".to_string(),
+                Default::default(),
+                false,
             )
             .await
             .unwrap();
@@ -1446,6 +1638,8 @@ mod tests {
                 false,
                 "wocow".to_string(),
                 String::new(),
+                Default::default(),
+                false,
             )
             .await
             .unwrap();
@@ -1489,7 +1683,101 @@ mod tests {
         assert!(del.starts_with("HTTP/1.1 204"));
         assert!(!temp_root.join("sub").exists());
 
-        svc.stop_all();
+        svc.stop_all().await;
         let _ = fs::remove_dir_all(&temp_root);
+    }
+
+    #[test]
+    fn legacy_shares_are_webdav_only_and_protocols_round_trip() {
+        use crate::models::{DiskShareConfig, SavedPathShare, ShareProtocols};
+        let old: DiskShareConfig = serde_json::from_str(r#"{"port":18900}"#).unwrap();
+        assert_eq!(old.protocols, ShareProtocols::default());
+        let mut saved: SavedPathShare =
+            serde_json::from_str(r#"{"id":"c:","name":"test","rootPath":"C:\\","autoStart":true}"#)
+                .unwrap();
+        assert!(saved.protocols.webdav && saved.protocols.smb_name.is_none());
+        saved.protocols = ShareProtocols {
+            webdav: false,
+            smb_name: Some("MHW".into()),
+        };
+        let json = serde_json::to_value(&saved).unwrap();
+        assert_eq!(json["smbName"], "MHW");
+        assert_eq!(json["webdav"], false);
+        let restored: SavedPathShare = serde_json::from_value(json).unwrap();
+        assert_eq!(restored.protocols, saved.protocols);
+        assert!(restored.auto_start);
+    }
+
+    #[tokio::test]
+    async fn dual_share_transitions_preserve_webdav_and_validate_before_changes() {
+        use crate::models::ShareProtocols;
+        let svc = ShareService::new();
+        let sample = std::env::temp_dir().join(format!("wvd-dual-{}", Uuid::new_v4()));
+        fs::create_dir_all(&sample).unwrap();
+        fs::write(sample.join("hello.txt"), "test-data").unwrap();
+        let start = |webdav, name: Option<&str>, port| {
+            svc.start_share(
+                "demo".into(),
+                None,
+                "Demo".into(),
+                sample.to_string_lossy().into_owned(),
+                port,
+                true,
+                "user".into(),
+                String::new(),
+                ShareProtocols {
+                    webdav,
+                    smb_name: name.map(String::from),
+                },
+                false,
+            )
+        };
+        let test_name = format!("WVDTest-{}", Uuid::new_v4());
+        let dav = start(true, None, 0).await.unwrap();
+        assert!(start(false, None, dav.port).await.is_err());
+        assert!(start(true, Some("bad/name"), dav.port).await.is_err());
+        let occupied = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        assert!(start(
+            true,
+            Some(&test_name),
+            occupied.local_addr().unwrap().port()
+        )
+        .await
+        .is_err());
+        assert_eq!(svc.get_active_share("DEMO").unwrap().urls, dav.urls);
+        let dual = start(true, Some(&test_name), dav.port).await.unwrap();
+        assert!(dual.urls[0].starts_with(r"\\") && dual.urls[0].ends_with(&test_name));
+        assert!(dual.urls.iter().any(|u| u.starts_with("http://")));
+        assert!(dual.smb_account.is_some());
+        if std::env::var("WVD_LIVE_SMB_TEST").as_deref() == Ok("1") {
+            let remote = Path::new(&dual.urls[0]).join("hello.txt");
+            assert_eq!(fs::read_to_string(&remote).unwrap(), "test-data");
+            assert!(fs::OpenOptions::new().write(true).open(&remote).is_err());
+        }
+        let data = send_raw_http(
+            dav.port,
+            "GET /hello.txt HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n",
+        )
+        .await;
+        assert!(data.ends_with("test-data"));
+        let smb = start(false, Some(&test_name), dav.port).await.unwrap();
+        assert!(!smb.urls.is_empty());
+        assert!(smb
+            .urls
+            .iter()
+            .all(|u| u.starts_with(r"\\") && u.ends_with(&format!(r"\{test_name}"))));
+        let expected_ips = discover_lan_ipv4s();
+        for ip in &expected_ips {
+            assert!(smb.urls.contains(&format!(r"\\{ip}\{test_name}")));
+        }
+        let dav_again = start(true, None, dav.port).await.unwrap();
+        if std::env::var("WVD_LIVE_SMB_TEST").as_deref() == Ok("1") {
+            assert!(!Path::new(&dual.urls[0]).join("hello.txt").exists());
+        }
+        assert!(dav_again.smb_account.is_none());
+        assert_eq!(dav_again.port, dav.port);
+        svc.stop_share("demo").await.unwrap();
+        assert!(svc.get_all_active_list().is_empty());
+        fs::remove_dir_all(&sample).unwrap();
     }
 }

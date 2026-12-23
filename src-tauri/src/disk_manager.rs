@@ -485,12 +485,6 @@ impl DiskManager {
                 "Unknown".to_string()
             };
 
-            // Auto-stop network share if disk was externally detached
-            if !raw.attached || (primary_drive_letter.is_none() && mount_paths.is_empty()) {
-                self.share_service.stop_share(&id);
-            }
-            let active_share = self.share_service.get_active_share(&id);
-
             merged.push(DiskEntry {
                 id: id.clone(),
                 path: raw.path,
@@ -519,11 +513,32 @@ impl DiskManager {
                 silent_preview_active: silent_root.is_some(),
                 silent_preview_root: silent_root,
                 share_config: meta.share_config,
-                active_share,
+                active_share: None,
                 last_modified_ms: raw.last_modified_ms,
             });
         }
 
+        // A detached external image can also disappear from the inspection result entirely.
+        for share in self.share_service.get_all_active_list() {
+            if let Some(disk_id) = &share.disk_id {
+                let still_mounted = merged.iter().any(|d| {
+                    d.id == *disk_id
+                        && d.attached
+                        && Self::resolve_share_root(d).is_some_and(|root| {
+                            normalize_disk_id(&root) == normalize_disk_id(&share.root_path)
+                        })
+                });
+                if !still_mounted {
+                    if let Err(e) = self.share_service.stop_share(&share.id).await {
+                        eprintln!("Share cleanup: {e}");
+                    }
+                }
+            }
+        }
+        let active = self.share_service.get_all_active();
+        for d in &mut merged {
+            d.active_share = active.get(&d.id).cloned();
+        }
         merged.sort_by(|a, b| {
             b.attached
                 .cmp(&a.attached)
@@ -632,7 +647,7 @@ impl DiskManager {
 
     pub async fn dismount_disk(&self, disk_path: &str) -> Result<(), String> {
         let id = normalize_disk_id(disk_path);
-        self.share_service.stop_share(&id);
+        self.share_service.stop_share(&id).await?;
         self.index_db.cancel_indexing(&id);
         self.silent_sessions.write().unwrap().remove(&id);
         let _: Value = self
@@ -997,7 +1012,7 @@ impl DiskManager {
         disk.mount_paths.first().cloned()
     }
 
-    fn sync_active_shares_into_cache(&self) {
+    pub(crate) fn sync_active_shares_into_cache(&self) {
         let active_map = self.share_service.get_all_active();
         let mut guard = self.disks.write().unwrap();
         for d in guard.iter_mut() {
@@ -1007,41 +1022,28 @@ impl DiskManager {
         }
     }
 
-    async fn try_auto_share_disk(&self, disk: &DiskEntry, sc: &DiskShareConfig) -> Result<ActiveShareInfo, String> {
+    async fn try_auto_share_disk(
+        &self,
+        disk: &DiskEntry,
+        sc: &DiskShareConfig,
+    ) -> Result<ActiveShareInfo, String> {
         let root = Self::resolve_share_root(disk)
             .ok_or_else(|| "磁盘未分配盘符或目录挂载点".to_string())?;
         let effective_ro = sc.read_only || disk.read_only || disk.format == "iso";
-        match self
-            .share_service
+        self.share_service
             .start_share(
                 disk.id.clone(),
                 Some(disk.id.clone()),
                 disk.name.clone(),
-                root.clone(),
+                root,
                 sc.port,
                 effective_ro,
                 sc.username.clone(),
                 sc.password.clone(),
+                sc.protocols.clone(),
+                true,
             )
             .await
-        {
-            Ok(info) => Ok(info),
-            Err(_) if sc.port != 0 => {
-                self.share_service
-                    .start_share(
-                        disk.id.clone(),
-                        Some(disk.id.clone()),
-                        disk.name.clone(),
-                        root,
-                        0,
-                        effective_ro,
-                        sc.username.clone(),
-                        sc.password.clone(),
-                    )
-                    .await
-            }
-            Err(e) => Err(e),
-        }
     }
 
     pub async fn restore_auto_shares(&self) {
@@ -1066,37 +1068,22 @@ impl DiskManager {
             if !Path::new(&item.root_path).exists() {
                 continue;
             }
-            let started = match self
+            let started = self
                 .share_service
                 .start_share(
-                    item.id.clone(),
+                    item.id,
                     None,
-                    item.name.clone(),
-                    item.root_path.clone(),
+                    item.name,
+                    item.root_path,
                     item.port,
                     item.read_only,
-                    item.username.clone(),
-                    item.password.clone(),
+                    item.username,
+                    item.password,
+                    item.protocols,
+                    true,
                 )
                 .await
-            {
-                Ok(_) => true,
-                Err(_) if item.port != 0 => self
-                    .share_service
-                    .start_share(
-                        item.id.clone(),
-                        None,
-                        item.name.clone(),
-                        item.root_path.clone(),
-                        0,
-                        item.read_only,
-                        item.username.clone(),
-                        item.password.clone(),
-                    )
-                    .await
-                    .is_ok(),
-                Err(_) => false,
-            };
+                .is_ok();
             if started {
                 any_started = true;
             }
@@ -1140,10 +1127,13 @@ impl DiskManager {
                         effective_ro,
                         options.username.clone(),
                         options.password.clone(),
+                        options.protocols.clone(),
+                        false,
                     )
                     .await?;
 
                 let saved_cfg = DiskShareConfig {
+                    protocols: options.protocols,
                     port: info.port,
                     read_only: effective_ro,
                     username: info.username.clone(),
@@ -1204,10 +1194,13 @@ impl DiskManager {
                 options.read_only,
                 options.username.clone(),
                 options.password.clone(),
+                options.protocols.clone(),
+                false,
             )
             .await?;
 
         self.store.upsert_custom_share(SavedPathShare {
+            protocols: options.protocols,
             id: share_id,
             name: display_name,
             root_path: clean_root,
@@ -1222,16 +1215,18 @@ impl DiskManager {
         Ok(info)
     }
 
-    pub fn stop_share(&self, share_id: &str) {
-        self.share_service.stop_share(share_id);
+    pub async fn stop_share(&self, share_id: &str) -> Result<(), String> {
+        self.share_service.stop_share(share_id).await?;
         self.sync_active_shares_into_cache();
         (self.on_changed)();
+        Ok(())
     }
 
-    pub fn remove_saved_share(&self, share_id: &str) {
-        self.share_service.stop_share(share_id);
+    pub async fn remove_saved_share(&self, share_id: &str) -> Result<(), String> {
+        self.share_service.stop_share(share_id).await?;
         self.store.remove_custom_share(share_id);
         self.sync_active_shares_into_cache();
         (self.on_changed)();
+        Ok(())
     }
 }

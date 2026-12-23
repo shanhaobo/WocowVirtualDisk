@@ -2,6 +2,7 @@ import React, { useEffect, useMemo, useState } from 'react'
 import {
   Check,
   Copy,
+  Disc,
   ExternalLink,
   Eye,
   EyeOff,
@@ -21,6 +22,8 @@ import {
 import { t } from '../shared/i18n'
 import {
   normalizeDiskId,
+  shareLabel,
+  type ShareProtocols,
   type ActiveShareInfo,
   type DiskEntry,
   type Locale,
@@ -47,7 +50,7 @@ function generateRandomPassword(length = 8): string {
 }
 
 function suggestNextPort(activeShares: ActiveShareInfo[], preferred?: number): number {
-  const used = new Set(activeShares.map(s => s.port))
+  const used = new Set(activeShares.filter(s => s.webdav !== false).map(s => s.port))
   if (preferred && preferred > 0 && !used.has(preferred)) return preferred
   let candidate = 18080
   while (used.has(candidate) && candidate < 65500) {
@@ -80,12 +83,20 @@ export const ShareDiskModal: React.FC<Props> = ({
     [allDisks],
   )
 
+  const scopedDisk = initialDisk ?? null
+  const isSingleDisk = Boolean(scopedDisk)
+
   const [localDrives, setLocalDrives] = useState<Array<{ letter: string; path: string }>>([])
-  const [selectedDiskId, setSelectedDiskId] = useState<string | null>(initialDisk?.id ?? null)
-  const [rootPath, setRootPath] = useState<string>(initialDisk ? resolveDiskRoot(initialDisk) : '')
-  const [displayName, setDisplayName] = useState<string>(initialDisk?.name ?? '')
+  const [selectedDiskId, setSelectedDiskId] = useState<string | null>(scopedDisk?.id ?? null)
+  const [rootPath, setRootPath] = useState<string>(scopedDisk ? resolveDiskRoot(scopedDisk) : '')
+  const [displayName, setDisplayName] = useState<string>(scopedDisk?.activeShare?.name ?? scopedDisk?.name ?? '')
+
+  const effectiveRootPath = scopedDisk ? resolveDiskRoot(scopedDisk) : rootPath
 
   const linkedDisk = useMemo(() => {
+    if (scopedDisk) {
+      return mountedDisks.find(d => d.id === scopedDisk.id) ?? null
+    }
     if (selectedDiskId) {
       return mountedDisks.find(d => d.id === selectedDiskId) ?? null
     }
@@ -97,19 +108,30 @@ export const ShareDiskModal: React.FC<Props> = ({
         return r && normalizeDiskId(r) === norm
       }) ?? null
     )
-  }, [selectedDiskId, rootPath, mountedDisks])
+  }, [scopedDisk, selectedDiskId, rootPath, mountedDisks])
 
-  const forcedReadOnly = Boolean(linkedDisk && (linkedDisk.readOnly || linkedDisk.format === 'iso'))
+  const forcedReadOnly = Boolean(
+    (scopedDisk && (scopedDisk.readOnly || scopedDisk.format === 'iso')) ||
+      (linkedDisk && (linkedDisk.readOnly || linkedDisk.format === 'iso')),
+  )
 
   const currentShareId = useMemo(() => {
+    if (scopedDisk) return scopedDisk.id
     if (linkedDisk) return linkedDisk.id
     if (!rootPath.trim()) return ''
     return normalizeDiskId(rootPath)
-  }, [linkedDisk, rootPath])
+  }, [scopedDisk, linkedDisk, rootPath])
 
   const activeForTarget = useMemo(
-    () => activeShares.find(s => s.id === currentShareId) ?? null,
-    [activeShares, currentShareId],
+    () =>
+      activeShares.find(
+        s =>
+          s.id === currentShareId ||
+          (scopedDisk && s.diskId === scopedDisk.id) ||
+          (linkedDisk && s.diskId === linkedDisk.id) ||
+          (effectiveRootPath.trim() && normalizeDiskId(s.rootPath) === normalizeDiskId(effectiveRootPath)),
+      ) ?? null,
+    [activeShares, currentShareId, scopedDisk, linkedDisk, effectiveRootPath],
   )
 
   const savedForTarget = useMemo(
@@ -119,8 +141,19 @@ export const ShareDiskModal: React.FC<Props> = ({
 
   const [port, setPort] = useState<string>(() => {
     const p = initialDisk?.activeShare?.port ?? initialDisk?.shareConfig?.port
-    return String(suggestNextPort(activeShares, p))
+    return String(initialDisk?.activeShare?.port ?? suggestNextPort(activeShares, p))
   })
+  const initialProtocols = initialDisk?.activeShare ?? initialDisk?.shareConfig
+  const [webdav, setWebdav] = useState(initialProtocols?.webdav !== false)
+  const [smb, setSmb] = useState(Boolean(initialProtocols?.smbName))
+  const [smbName, setSmbName] = useState(initialProtocols?.smbName ?? '')
+  const suggestedSmbName = (effectiveRootPath.trim().replace(/[\\/]+$/, '').split(/[\\/]/).pop() || 'Wocow')
+    .replace(/:$/, '').replace(/[\\/:*?"<>|,;+=\[\]\x00-\x1f]/g, '_').slice(0, 80).replace(/[.$ ]+$/, '') || 'Wocow'
+  const loadProtocols = (config?: ShareProtocols) => {
+    setWebdav(config?.webdav !== false)
+    setSmb(Boolean(config?.smbName))
+    setSmbName(config?.smbName ?? '')
+  }
   const [readOnly, setReadOnly] = useState<boolean>(
     forcedReadOnly ? true : (initialDisk?.activeShare?.readOnly ?? initialDisk?.shareConfig?.readOnly ?? true),
   )
@@ -135,8 +168,9 @@ export const ShareDiskModal: React.FC<Props> = ({
   const [errorMsg, setErrorMsg] = useState<string | null>(null)
 
   useEffect(() => {
+    if (isSingleDisk) return
     void window.wvd.listLocalDrives().then(setLocalDrives)
-  }, [])
+  }, [isSingleDisk])
 
   useEffect(() => {
     if (forcedReadOnly) setReadOnly(true)
@@ -145,9 +179,10 @@ export const ShareDiskModal: React.FC<Props> = ({
   const selectVirtualDisk = (disk: DiskEntry) => {
     setSelectedDiskId(disk.id)
     setRootPath(resolveDiskRoot(disk))
-    setDisplayName(disk.name)
+    setDisplayName(disk.activeShare?.name ?? disk.name)
     const active = disk.activeShare
     const saved = disk.shareConfig
+    loadProtocols(active ?? saved)
     setPort(String(active?.port ?? suggestNextPort(activeShares, saved?.port)))
     setReadOnly(disk.readOnly || disk.format === 'iso' ? true : (active?.readOnly ?? saved?.readOnly ?? true))
     setUsername(active?.username ?? saved?.username ?? 'wocow')
@@ -168,15 +203,22 @@ export const ShareDiskModal: React.FC<Props> = ({
     }
     setSelectedDiskId(null)
     setRootPath(path)
-    setDisplayName(name ?? '')
     const existingActive = activeShares.find(s => s.id === norm)
     const existingSaved = savedShares.find(s => s.id === norm)
+    loadProtocols(existingActive ?? existingSaved)
+    setDisplayName(existingActive?.name ?? existingSaved?.name ?? name ?? '')
     setPort(String(existingActive?.port ?? suggestNextPort(activeShares, existingSaved?.port)))
     setReadOnly(existingActive?.readOnly ?? existingSaved?.readOnly ?? true)
     setUsername(existingActive?.username ?? existingSaved?.username ?? 'wocow')
     setPassword(existingSaved?.password ?? '')
     setAutoStart(existingSaved?.autoStart ?? false)
     setErrorMsg(null)
+  }
+
+  const selectActive = (share: ActiveShareInfo) => {
+    const disk = mountedDisks.find(d => d.id === share.diskId)
+    if (disk) selectVirtualDisk(disk)
+    else selectLocalPath(share.rootPath, share.name)
   }
 
   const handlePickFolder = async () => {
@@ -188,11 +230,11 @@ export const ShareDiskModal: React.FC<Props> = ({
 
   const handleStartOrApply = async () => {
     setErrorMsg(null)
-    if (!linkedDisk && !rootPath.trim()) {
+    if (isSingleDisk ? !linkedDisk : !linkedDisk && !rootPath.trim()) {
       setErrorMsg(tr('sharePathPlaceholder'))
       return
     }
-    const parsedPort = Number(port.trim() || '0')
+    const parsedPort = webdav ? Number(port.trim() || '0') : (activeForTarget?.port ?? savedForTarget?.port ?? linkedDisk?.shareConfig?.port ?? 18080)
     if (!Number.isInteger(parsedPort) || parsedPort < 0 || parsedPort > 65535) {
       setErrorMsg('Port must be between 0 and 65535')
       return
@@ -203,6 +245,8 @@ export const ShareDiskModal: React.FC<Props> = ({
         diskId: linkedDisk?.id,
         rootPath: linkedDisk ? undefined : rootPath.trim(),
         name: displayName.trim() || undefined,
+        webdav,
+        smbName: smb ? smbName.trim() || suggestedSmbName : undefined,
         port: parsedPort,
         readOnly: forcedReadOnly ? true : readOnly,
         username: username.trim() || 'wocow',
@@ -210,6 +254,7 @@ export const ShareDiskModal: React.FC<Props> = ({
         autoShareOnMount: autoStart,
       })
       setPort(String(info.port))
+      loadProtocols(info)
       onToast(tr('toastShareStarted', { url: info.urls[0] ?? `http://127.0.0.1:${info.port}/` }))
     } catch (err) {
       const msg = (err as Error).message || 'Failed to start share'
@@ -242,6 +287,8 @@ export const ShareDiskModal: React.FC<Props> = ({
       const info = await window.wvd.startShare({
         rootPath: item.rootPath,
         name: item.name,
+        webdav: item.webdav !== false,
+        smbName: item.smbName,
         port: item.port,
         readOnly: item.readOnly,
         username: item.username,
@@ -280,9 +327,14 @@ export const ShareDiskModal: React.FC<Props> = ({
     }
   }
 
+  const visibleActiveShares = useMemo(
+    () => (isSingleDisk ? (activeForTarget ? [activeForTarget] : []) : activeShares),
+    [isSingleDisk, activeForTarget, activeShares],
+  )
+
   const inactiveSavedShares = useMemo(
-    () => savedShares.filter(s => !activeShares.some(a => a.id === s.id)),
-    [savedShares, activeShares],
+    () => (isSingleDisk ? [] : savedShares.filter(s => !activeShares.some(a => a.id === s.id))),
+    [isSingleDisk, savedShares, activeShares],
   )
 
   return (
@@ -295,7 +347,9 @@ export const ShareDiskModal: React.FC<Props> = ({
               <Share2 className="w-4 h-4" />
             </div>
             <div className="min-w-0">
-              <h3 className="text-sm font-semibold truncate">{tr('shareTitle')}</h3>
+              <h3 className="text-sm font-semibold truncate">
+                {scopedDisk ? `${tr('shareTitle')} · ${scopedDisk.name}` : tr('shareTitle')}
+              </h3>
               <p className="text-[11px] text-zinc-500 dark:text-zinc-400 truncate">{tr('shareSubtitle')}</p>
             </div>
           </div>
@@ -311,14 +365,18 @@ export const ShareDiskModal: React.FC<Props> = ({
         {/* Body */}
         <div className="p-5 space-y-4 overflow-y-auto text-xs">
           {/* Active Shares List */}
-          {activeShares.length > 0 && (
+          {visibleActiveShares.length > 0 && (
             <div className="space-y-2">
               <div className="flex items-center gap-1.5 text-[11px] font-semibold text-emerald-700 dark:text-emerald-400">
                 <Wifi className="w-3.5 h-3.5" />
-                <span>{tr('shareActiveListTitle', { n: activeShares.length })}</span>
+                <span>
+                  {isSingleDisk
+                    ? tr('shareCurrentDiskActive')
+                    : tr('shareActiveListTitle', { n: visibleActiveShares.length })}
+                </span>
               </div>
               <div className="space-y-2">
-                {activeShares.map(share => (
+                {visibleActiveShares.map(share => (
                   <div
                     key={share.id}
                     className="rounded-xl p-3 bg-emerald-50/70 dark:bg-emerald-950/25 border border-emerald-200/80 dark:border-emerald-900/60 space-y-2"
@@ -326,7 +384,18 @@ export const ShareDiskModal: React.FC<Props> = ({
                     <div className="flex items-center justify-between gap-2">
                       <div className="min-w-0">
                         <div className="flex items-center gap-2 flex-wrap">
-                          <span className="font-semibold text-xs truncate">{share.name}</span>
+                          {isSingleDisk ? (
+                            <span className="font-semibold text-xs truncate">{share.name}</span>
+                          ) : (
+                            <button
+                              type="button"
+                              className="font-semibold text-xs truncate hover:underline"
+                              onClick={() => selectActive(share)}
+                            >
+                              {share.name}
+                            </button>
+                          )}
+                          <span className="text-[10px] font-medium">{shareLabel(share)}</span>
                           <span className="font-mono text-[10px] text-zinc-500 dark:text-zinc-400 truncate">
                             {share.rootPath}
                           </span>
@@ -354,6 +423,7 @@ export const ShareDiskModal: React.FC<Props> = ({
                     </div>
 
                     <div className="space-y-1">
+                      {share.smbAccount && <div className="text-[11px] select-text">SMB · {share.smbAccount}</div>}
                       {share.urls.map(url => (
                         <div
                           key={url}
@@ -381,7 +451,7 @@ export const ShareDiskModal: React.FC<Props> = ({
                               className="fluent-btn-secondary py-0.5 px-2 text-[11px]"
                             >
                               <ExternalLink className="w-3 h-3" />
-                              {tr('shareOpenBrowser')}
+                              {tr(url.startsWith('http://') ? 'shareOpenBrowser' : 'shareOpenExplorer')}
                             </button>
                           </div>
                         </div>
@@ -393,80 +463,141 @@ export const ShareDiskModal: React.FC<Props> = ({
             </div>
           )}
 
-          {/* Target Drive / Folder Picker */}
+          {/* Target Drive / Folder Picker or Scoped Disk Summary */}
           <div className="rounded-xl p-3.5 bg-zinc-50/70 dark:bg-zinc-900/40 border border-zinc-200/80 dark:border-zinc-800 space-y-3">
-            <div className="space-y-1.5">
-              <div className="text-[11px] font-semibold text-zinc-600 dark:text-zinc-300">
-                {tr('shareTargetLabel')}
+            {scopedDisk ? (
+              <div className="flex items-center justify-between gap-2 px-3 py-2 rounded-xl bg-white dark:bg-zinc-900/60 border border-zinc-200/80 dark:border-zinc-800">
+                <div className="flex items-center gap-2 min-w-0">
+                  {scopedDisk.format === 'iso' ? (
+                    <Disc className="w-4 h-4 text-violet-500 shrink-0" />
+                  ) : (
+                    <HardDrive className="w-4 h-4 text-[#0067C0] dark:text-[#60CDFF] shrink-0" />
+                  )}
+                  <span className="font-semibold text-xs truncate">{scopedDisk.name}</span>
+                  {effectiveRootPath && (
+                    <span className="px-1.5 py-0.5 rounded bg-zinc-100 dark:bg-zinc-800 font-mono text-[11px] text-zinc-600 dark:text-zinc-300 truncate">
+                      {effectiveRootPath}
+                    </span>
+                  )}
+                </div>
+                <span
+                  className={`px-2 py-0.5 rounded-full text-[10px] font-semibold shrink-0 ${
+                    activeForTarget
+                      ? 'bg-emerald-100 text-emerald-700 dark:bg-emerald-950 dark:text-emerald-300'
+                      : 'bg-zinc-200/70 text-zinc-600 dark:bg-zinc-800 dark:text-zinc-400'
+                  }`}
+                >
+                  {activeForTarget ? shareLabel(activeForTarget) : tr('shareStatusStopped')}
+                </span>
               </div>
+            ) : (
+              <div className="space-y-1.5">
+                <div className="text-[11px] font-semibold text-zinc-600 dark:text-zinc-300">
+                  {tr('shareTargetLabel')}
+                </div>
 
-              {/* Quick Local Drives + Mounted Virtual Disks chips */}
-              <div className="flex flex-wrap items-center gap-1.5">
-                <span className="text-[10px] text-zinc-400 mr-0.5">{tr('shareQuickDrives')}:</span>
-                {localDrives.map(d => {
-                  const isSel = normalizeDiskId(rootPath) === normalizeDiskId(d.path)
-                  const isSharing = activeShares.some(s => normalizeDiskId(s.rootPath) === normalizeDiskId(d.path))
-                  return (
-                    <button
-                      key={d.path}
-                      type="button"
-                      onClick={() => selectLocalPath(d.path, `${d.letter}:`)}
-                      className={`inline-flex items-center gap-1 px-2 py-1 rounded-lg font-mono text-[11px] border transition ${
-                        isSel
-                          ? 'bg-[#0067C0] text-white border-[#0067C0] dark:bg-[#60CDFF] dark:text-zinc-950 dark:border-[#60CDFF]'
-                          : 'bg-white dark:bg-zinc-800/80 border-zinc-200 dark:border-zinc-700 hover:border-[#0067C0]'
-                      }`}
-                    >
-                      <HardDrive className="w-3 h-3" />
-                      {d.letter}:
-                      {isSharing && <span className="w-1.5 h-1.5 rounded-full bg-emerald-400" />}
-                    </button>
-                  )
-                })}
-                {mountedDisks
-                  .filter(d => !d.primaryDriveLetter && d.mountPaths.length > 0)
-                  .map(d => {
-                    const isSel = linkedDisk?.id === d.id
+                {/* Quick Local Drives + Mounted Virtual Disks chips */}
+                <div className="flex flex-wrap items-center gap-1.5">
+                  <span className="text-[10px] text-zinc-400 mr-0.5">{tr('shareQuickDrives')}:</span>
+                  {localDrives.map(d => {
+                    const isSel = normalizeDiskId(rootPath) === normalizeDiskId(d.path)
+                    const isSharing = activeShares.some(s => normalizeDiskId(s.rootPath) === normalizeDiskId(d.path))
                     return (
                       <button
-                        key={d.id}
+                        key={d.path}
                         type="button"
-                        onClick={() => selectVirtualDisk(d)}
-                        className={`inline-flex items-center gap-1 px-2 py-1 rounded-lg text-[11px] border transition ${
+                        onClick={() => selectLocalPath(d.path, `${d.letter}:`)}
+                        className={`inline-flex items-center gap-1 px-2 py-1 rounded-lg font-mono text-[11px] border transition ${
                           isSel
                             ? 'bg-[#0067C0] text-white border-[#0067C0] dark:bg-[#60CDFF] dark:text-zinc-950 dark:border-[#60CDFF]'
                             : 'bg-white dark:bg-zinc-800/80 border-zinc-200 dark:border-zinc-700 hover:border-[#0067C0]'
                         }`}
                       >
-                        <FolderOpen className="w-3 h-3" />
-                        {d.name}
+                        <HardDrive className="w-3 h-3" />
+                        {d.letter}:
+                        {isSharing && <span className="w-1.5 h-1.5 rounded-full bg-emerald-400" />}
                       </button>
                     )
                   })}
-              </div>
+                  {mountedDisks
+                    .filter(d => !d.primaryDriveLetter && d.mountPaths.length > 0)
+                    .map(d => {
+                      const isSel = linkedDisk?.id === d.id
+                      return (
+                        <button
+                          key={d.id}
+                          type="button"
+                          onClick={() => selectVirtualDisk(d)}
+                          className={`inline-flex items-center gap-1 px-2 py-1 rounded-lg text-[11px] border transition ${
+                            isSel
+                              ? 'bg-[#0067C0] text-white border-[#0067C0] dark:bg-[#60CDFF] dark:text-zinc-950 dark:border-[#60CDFF]'
+                              : 'bg-white dark:bg-zinc-800/80 border-zinc-200 dark:border-zinc-700 hover:border-[#0067C0]'
+                          }`}
+                        >
+                          <FolderOpen className="w-3 h-3" />
+                          {d.name}
+                        </button>
+                      )
+                    })}
+                </div>
 
-              {/* Manual path input + folder browser */}
-              <div className="flex items-center gap-2">
-                <input
-                  type="text"
-                  className="fluent-input flex-1 font-mono"
-                  placeholder={tr('sharePathPlaceholder')}
-                  value={rootPath}
-                  onChange={e => {
-                    setSelectedDiskId(null)
-                    setRootPath(e.target.value)
-                  }}
-                />
-                <button
-                  type="button"
-                  onClick={() => void handlePickFolder()}
-                  className="fluent-btn-secondary shrink-0"
-                >
-                  <FolderOpen className="w-3.5 h-3.5" />
-                  {tr('shareBrowseBtn')}
-                </button>
+                {/* Manual path input + folder browser */}
+                <div className="flex items-center gap-2">
+                  <input
+                    type="text"
+                    className="fluent-input flex-1 font-mono"
+                    placeholder={tr('sharePathPlaceholder')}
+                    value={rootPath}
+                    onBlur={() => {
+                      if (!selectedDiskId && (activeForTarget || savedForTarget)) selectLocalPath(rootPath)
+                    }}
+                    onChange={e => {
+                      setSelectedDiskId(null)
+                      setRootPath(e.target.value)
+                    }}
+                  />
+                  <button
+                    type="button"
+                    onClick={() => void handlePickFolder()}
+                    className="fluent-btn-secondary shrink-0"
+                  >
+                    <FolderOpen className="w-3.5 h-3.5" />
+                    {tr('shareBrowseBtn')}
+                  </button>
+                </div>
               </div>
-            </div>
+            )}
+
+            <fieldset className="space-y-2">
+              <legend className="text-[11px] font-semibold text-zinc-600 dark:text-zinc-300">
+                {tr('shareProtocols')}
+              </legend>
+              <div className="flex flex-wrap gap-2">
+                {(['smb', 'webdav'] as const).map(protocol => {
+                  const enabled = protocol === 'smb' ? smb : webdav
+                  return (
+                    <label key={protocol} className={'flex flex-1 items-center gap-2 rounded-xl border px-3 py-2 cursor-pointer ' +
+                      (enabled ? 'border-sky-500 bg-sky-500/5' : 'border-zinc-200 dark:border-zinc-700')}>
+                      <input type="checkbox" checked={enabled} className="accent-sky-600"
+                        onChange={e => protocol === 'smb' ? setSmb(e.target.checked) : setWebdav(e.target.checked)} />
+                      <strong>{protocol === 'smb' ? 'SMB' : 'WebDAV / HTTP'}</strong>
+                      <span className="ml-auto text-[10px] text-zinc-500">{protocol === 'smb' ? 'TCP 445' : ''}</span>
+                    </label>
+                  )
+                })}
+              </div>
+              {smb && (
+                <div className="space-y-1.5">
+                  <label className="block text-[11px] text-zinc-500 dark:text-zinc-400">
+                    {tr('shareSmbName')}
+                    <input type="text" maxLength={80} className="fluent-input w-full mt-1 font-mono"
+                      value={smbName} placeholder={suggestedSmbName}
+                      onChange={e => setSmbName(e.target.value)} />
+                  </label>
+                  <p className="text-[11px] leading-relaxed text-zinc-500 dark:text-zinc-400">{tr('shareSmbHint')}</p>
+                </div>
+              )}
+            </fieldset>
 
             {/* Display Name */}
             <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
@@ -482,9 +613,9 @@ export const ShareDiskModal: React.FC<Props> = ({
                   onChange={e => setDisplayName(e.target.value)}
                 />
               </div>
-              <div>
+              {webdav && <div>
                 <label className="block text-[11px] font-medium text-zinc-500 dark:text-zinc-400 mb-1">
-                  {tr('sharePortLabel')}
+                  WebDAV · {tr('sharePortLabel')}
                 </label>
                 <input
                   type="number"
@@ -494,7 +625,7 @@ export const ShareDiskModal: React.FC<Props> = ({
                   value={port}
                   onChange={e => setPort(e.target.value)}
                 />
-              </div>
+              </div>}
             </div>
 
             {/* Permission Mode */}
@@ -564,10 +695,10 @@ export const ShareDiskModal: React.FC<Props> = ({
             </div>
 
             {/* Credentials */}
-            <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+            {webdav && <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
               <div>
                 <label className="block text-[11px] font-medium text-zinc-500 dark:text-zinc-400 mb-1">
-                  {tr('shareUsernameLabel')}
+                  WebDAV · {tr('shareUsernameLabel')}
                 </label>
                 <input
                   type="text"
@@ -580,7 +711,7 @@ export const ShareDiskModal: React.FC<Props> = ({
 
               <div>
                 <label className="block text-[11px] font-medium text-zinc-500 dark:text-zinc-400 mb-1">
-                  {tr('sharePasswordLabel')}
+                  WebDAV · {tr('sharePasswordLabel')}
                 </label>
                 <div className="flex items-center gap-1">
                   <div className="relative flex-1">
@@ -612,7 +743,11 @@ export const ShareDiskModal: React.FC<Props> = ({
                   </button>
                 </div>
               </div>
-            </div>
+            </div>}
+
+            {webdav && !password && (
+              <p className="text-[11px] text-amber-700 dark:text-amber-400">{tr('shareDavOpen')}</p>
+            )}
 
             {/* Auto-start checkbox */}
             <label className="flex items-center gap-2 text-xs text-zinc-600 dark:text-zinc-300 cursor-pointer">
@@ -622,7 +757,7 @@ export const ShareDiskModal: React.FC<Props> = ({
                 onChange={e => setAutoStart(e.target.checked)}
               />
               <span>
-                {linkedDisk ? tr('shareAutoOnMountLabel') : tr('shareAutoOnStartupLabel')}
+                {isSingleDisk || linkedDisk ? tr('shareAutoOnMountLabel') : tr('shareAutoOnStartupLabel')}
               </span>
             </label>
 
@@ -651,7 +786,7 @@ export const ShareDiskModal: React.FC<Props> = ({
                     >
                       <div className="flex items-center gap-2">
                         <span className="font-semibold truncate">{item.name}</span>
-                        <span className="font-mono text-[10px] text-zinc-400">:{item.port}</span>
+                        <span className="font-mono text-[10px] text-zinc-400">{[item.smbName && 'SMB ' + item.smbName, item.webdav !== false && 'WebDAV :' + item.port].filter(Boolean).join(' + ')}</span>
                         <span className="text-[10px] text-zinc-400">
                           {item.readOnly ? tr('shareReadOnlyTitle') : tr('shareReadWriteTitle')}
                         </span>
@@ -685,9 +820,9 @@ export const ShareDiskModal: React.FC<Props> = ({
           )}
 
           {/* WebDAV connection tips */}
-          <div className="rounded-xl p-3 bg-zinc-50/80 dark:bg-zinc-900/50 border border-zinc-200/70 dark:border-zinc-800 text-[11px] text-zinc-500 dark:text-zinc-400 leading-relaxed">
+          {webdav && <div className="rounded-xl p-3 bg-zinc-50/80 dark:bg-zinc-900/50 border border-zinc-200/70 dark:border-zinc-800 text-[11px] text-zinc-500 dark:text-zinc-400 leading-relaxed">
             {tr('shareWebdavHint')}
-          </div>
+          </div>}
         </div>
 
         {/* Footer */}
@@ -711,7 +846,7 @@ export const ShareDiskModal: React.FC<Props> = ({
             </button>
             <button
               type="button"
-              disabled={busy || (!linkedDisk && !rootPath.trim())}
+              disabled={busy || (!smb && !webdav) || (isSingleDisk ? !linkedDisk : !linkedDisk && !rootPath.trim())}
               onClick={() => void handleStartOrApply()}
               className="fluent-btn-primary"
             >

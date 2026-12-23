@@ -46,9 +46,29 @@ pub struct VolumeInfo {
     pub free_bytes: u64,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct ShareProtocols {
+    #[serde(default = "default_true")]
+    pub webdav: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub smb_name: Option<String>,
+}
+
+impl Default for ShareProtocols {
+    fn default() -> Self {
+        Self {
+            webdav: true,
+            smb_name: None,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct DiskShareConfig {
+    #[serde(flatten)]
+    pub protocols: ShareProtocols,
     #[serde(default = "default_share_port")]
     pub port: u16,
     #[serde(default = "default_true")]
@@ -74,6 +94,7 @@ fn default_share_user() -> String {
 impl Default for DiskShareConfig {
     fn default() -> Self {
         Self {
+            protocols: ShareProtocols::default(),
             port: 18080,
             read_only: true,
             username: "wocow".to_string(),
@@ -86,6 +107,8 @@ impl Default for DiskShareConfig {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SavedPathShare {
+    #[serde(flatten)]
+    pub protocols: ShareProtocols,
     pub id: String,
     pub name: String,
     pub root_path: String,
@@ -104,6 +127,8 @@ pub struct SavedPathShare {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ActiveShareInfo {
+    #[serde(flatten)]
+    pub protocols: ShareProtocols,
     pub id: String,
     pub name: String,
     pub root_path: String,
@@ -114,12 +139,16 @@ pub struct ActiveShareInfo {
     pub auth_enabled: bool,
     pub username: String,
     pub urls: Vec<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub smb_account: Option<String>,
     pub started_at: String,
 }
 
 #[derive(Debug, Clone, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct StartShareOptions {
+    #[serde(flatten)]
+    pub protocols: ShareProtocols,
     #[serde(default)]
     pub disk_id: Option<String>,
     #[serde(default)]

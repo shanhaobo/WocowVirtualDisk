@@ -1,6 +1,6 @@
 {
   "name": "wocow-virtual-disk",
-  "version": "2.1.0",
+  "version": "2.2.0",
   "private": true,
   "productName": "WocowVirtualDisk",
   "description": "Windows 虚拟磁盘管理器（支持 VHDX/VHD/ISO 管理、静默预览与离线索引）",
