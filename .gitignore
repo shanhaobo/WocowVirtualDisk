@@ -11,6 +11,7 @@ src-tauri/gen/
 
 # Root project files
 !.gitignore
+!AGENTS.md
 !README.md
 !index.html
 !package.json
@@ -19,6 +20,10 @@ src-tauri/gen/
 !tailwind.config.js
 !tsconfig.json
 !vite.config.ts
+
+# Build & versioning scripts
+!scripts/
+!scripts/*.mjs
 
 # GitHub Actions workflows
 !.github/

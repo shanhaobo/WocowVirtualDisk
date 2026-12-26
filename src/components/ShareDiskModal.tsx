@@ -40,13 +40,28 @@ interface Props {
   onToast: (msg: string, isError?: boolean) => void
 }
 
-function generateRandomPassword(length = 8): string {
-  const chars = 'ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnpqrstuvwxyz23456789'
-  let out = ''
-  for (let i = 0; i < length; i++) {
-    out += chars[Math.floor(Math.random() * chars.length)]
+const DEFAULT_SMB_USERNAME = 'wocow_smb'
+
+function generateRandomPassword(length = 10): string {
+  const upper = 'ABCDEFGHJKLMNPQRSTUVWXYZ'
+  const lower = 'abcdefghijkmnpqrstuvwxyz'
+  const digits = '23456789'
+  const all = upper + lower + digits
+  const chars = [
+    upper[Math.floor(Math.random() * upper.length)],
+    lower[Math.floor(Math.random() * lower.length)],
+    digits[Math.floor(Math.random() * digits.length)],
+  ]
+  for (let i = chars.length; i < length; i++) {
+    chars.push(all[Math.floor(Math.random() * all.length)])
   }
-  return out
+  for (let i = chars.length - 1; i > 0; i--) {
+    const j = Math.floor(Math.random() * (i + 1))
+    const tmp = chars[i]
+    chars[i] = chars[j]
+    chars[j] = tmp
+  }
+  return chars.join('')
 }
 
 function suggestNextPort(activeShares: ActiveShareInfo[], preferred?: number): number {
@@ -62,6 +77,26 @@ function suggestNextPort(activeShares: ActiveShareInfo[], preferred?: number): n
 function resolveDiskRoot(disk: DiskEntry): string {
   if (disk.primaryDriveLetter) return `${disk.primaryDriveLetter}:\\`
   return disk.mountPaths[0] || ''
+}
+
+function resolveProtocolToggles(config?: ShareProtocols | null): {
+  smb: boolean
+  webdav: boolean
+  smbName: string
+} {
+  if (!config) {
+    return { smb: true, webdav: false, smbName: '' }
+  }
+  const hasSmb = Boolean(config.smbName)
+  const hasWebdav = config.webdav !== false
+  if (!hasSmb && !hasWebdav) {
+    return { smb: true, webdav: false, smbName: '' }
+  }
+  return {
+    smb: hasSmb,
+    webdav: hasWebdav,
+    smbName: config.smbName ?? '',
+  }
 }
 
 export const ShareDiskModal: React.FC<Props> = ({
@@ -139,20 +174,83 @@ export const ShareDiskModal: React.FC<Props> = ({
     [savedShares, currentShareId],
   )
 
+  const existingSmbCreds = useMemo(() => {
+    for (const s of activeShares) {
+      if (s.smbPassword) return { username: s.smbUsername || DEFAULT_SMB_USERNAME, password: s.smbPassword }
+    }
+    for (const d of allDisks) {
+      if (d.shareConfig?.smbPassword) {
+        return { username: d.shareConfig.smbUsername || DEFAULT_SMB_USERNAME, password: d.shareConfig.smbPassword }
+      }
+    }
+    for (const s of savedShares) {
+      if (s.smbPassword) return { username: s.smbUsername || DEFAULT_SMB_USERNAME, password: s.smbPassword }
+    }
+    return null
+  }, [activeShares, allDisks, savedShares])
+
+  const resolveSmbFormState = (active?: ActiveShareInfo | null, saved?: ShareProtocols | null) => {
+    if (active?.smbName) {
+      if (active.smbPassword) {
+        return {
+          mode: 'custom' as const,
+          user: active.smbUsername || DEFAULT_SMB_USERNAME,
+          pwd: active.smbPassword,
+        }
+      }
+      return {
+        mode: 'windows' as const,
+        user: saved?.smbUsername || existingSmbCreds?.username || DEFAULT_SMB_USERNAME,
+        pwd: saved?.smbPassword || existingSmbCreds?.password || '',
+      }
+    }
+    if (saved?.smbName) {
+      if (saved.smbPassword) {
+        return {
+          mode: 'custom' as const,
+          user: saved.smbUsername || DEFAULT_SMB_USERNAME,
+          pwd: saved.smbPassword,
+        }
+      }
+      return {
+        mode: 'windows' as const,
+        user: saved.smbUsername || existingSmbCreds?.username || DEFAULT_SMB_USERNAME,
+        pwd: existingSmbCreds?.password || '',
+      }
+    }
+    return {
+      mode: 'custom' as const,
+      user: saved?.smbUsername || existingSmbCreds?.username || DEFAULT_SMB_USERNAME,
+      pwd: saved?.smbPassword || existingSmbCreds?.password || '',
+    }
+  }
+
   const [port, setPort] = useState<string>(() => {
     const p = initialDisk?.activeShare?.port ?? initialDisk?.shareConfig?.port
     return String(initialDisk?.activeShare?.port ?? suggestNextPort(activeShares, p))
   })
   const initialProtocols = initialDisk?.activeShare ?? initialDisk?.shareConfig
-  const [webdav, setWebdav] = useState(initialProtocols?.webdav !== false)
-  const [smb, setSmb] = useState(Boolean(initialProtocols?.smbName))
-  const [smbName, setSmbName] = useState(initialProtocols?.smbName ?? '')
+  const initialToggles = resolveProtocolToggles(initialProtocols)
+  const initialSmbAuth = resolveSmbFormState(initialDisk?.activeShare, initialDisk?.shareConfig)
+  const [webdav, setWebdav] = useState(initialToggles.webdav)
+  const [smb, setSmb] = useState(initialToggles.smb)
+  const [smbName, setSmbName] = useState(initialToggles.smbName)
+  const [smbAuthMode, setSmbAuthMode] = useState<'custom' | 'windows'>(initialSmbAuth.mode)
+  const [smbUsername, setSmbUsername] = useState<string>(initialSmbAuth.user)
+  const [smbPassword, setSmbPassword] = useState<string>(initialSmbAuth.pwd)
+  const [showSmbPwd, setShowSmbPwd] = useState(false)
+  const [visibleActiveSmbPwds, setVisibleActiveSmbPwds] = useState<Record<string, boolean>>({})
   const suggestedSmbName = (effectiveRootPath.trim().replace(/[\\/]+$/, '').split(/[\\/]/).pop() || 'Wocow')
     .replace(/:$/, '').replace(/[\\/:*?"<>|,;+=\[\]\x00-\x1f]/g, '_').slice(0, 80).replace(/[.$ ]+$/, '') || 'Wocow'
-  const loadProtocols = (config?: ShareProtocols) => {
-    setWebdav(config?.webdav !== false)
-    setSmb(Boolean(config?.smbName))
-    setSmbName(config?.smbName ?? '')
+  const loadProtocols = (active?: ActiveShareInfo | null, saved?: ShareProtocols | null) => {
+    const toggles = resolveProtocolToggles(active ?? saved)
+    setWebdav(toggles.webdav)
+    setSmb(toggles.smb)
+    setSmbName(toggles.smbName)
+    const nextAuth = resolveSmbFormState(active, saved)
+    setSmbAuthMode(nextAuth.mode)
+    setSmbUsername(nextAuth.user)
+    setSmbPassword(nextAuth.pwd)
   }
   const [readOnly, setReadOnly] = useState<boolean>(
     forcedReadOnly ? true : (initialDisk?.activeShare?.readOnly ?? initialDisk?.shareConfig?.readOnly ?? true),
@@ -182,7 +280,7 @@ export const ShareDiskModal: React.FC<Props> = ({
     setDisplayName(disk.activeShare?.name ?? disk.name)
     const active = disk.activeShare
     const saved = disk.shareConfig
-    loadProtocols(active ?? saved)
+    loadProtocols(active, saved)
     setPort(String(active?.port ?? suggestNextPort(activeShares, saved?.port)))
     setReadOnly(disk.readOnly || disk.format === 'iso' ? true : (active?.readOnly ?? saved?.readOnly ?? true))
     setUsername(active?.username ?? saved?.username ?? 'wocow')
@@ -205,7 +303,7 @@ export const ShareDiskModal: React.FC<Props> = ({
     setRootPath(path)
     const existingActive = activeShares.find(s => s.id === norm)
     const existingSaved = savedShares.find(s => s.id === norm)
-    loadProtocols(existingActive ?? existingSaved)
+    loadProtocols(existingActive, existingSaved)
     setDisplayName(existingActive?.name ?? existingSaved?.name ?? name ?? '')
     setPort(String(existingActive?.port ?? suggestNextPort(activeShares, existingSaved?.port)))
     setReadOnly(existingActive?.readOnly ?? existingSaved?.readOnly ?? true)
@@ -239,6 +337,10 @@ export const ShareDiskModal: React.FC<Props> = ({
       setErrorMsg('Port must be between 0 and 65535')
       return
     }
+    if (smb && smbAuthMode === 'custom' && !smbPassword) {
+      setErrorMsg(tr('shareSmbPasswordRequired'))
+      return
+    }
     setBusy(true)
     try {
       const info = await window.wvd.startShare({
@@ -247,6 +349,8 @@ export const ShareDiskModal: React.FC<Props> = ({
         name: displayName.trim() || undefined,
         webdav,
         smbName: smb ? smbName.trim() || suggestedSmbName : undefined,
+        smbUsername: smb && smbAuthMode === 'custom' ? smbUsername.trim() || DEFAULT_SMB_USERNAME : undefined,
+        smbPassword: smb && smbAuthMode === 'custom' ? smbPassword : undefined,
         port: parsedPort,
         readOnly: forcedReadOnly ? true : readOnly,
         username: username.trim() || 'wocow',
@@ -254,7 +358,7 @@ export const ShareDiskModal: React.FC<Props> = ({
         autoShareOnMount: autoStart,
       })
       setPort(String(info.port))
-      loadProtocols(info)
+      loadProtocols(info, savedForTarget ?? linkedDisk?.shareConfig)
       onToast(tr('toastShareStarted', { url: info.urls[0] ?? `http://127.0.0.1:${info.port}/` }))
     } catch (err) {
       const msg = (err as Error).message || 'Failed to start share'
@@ -289,6 +393,8 @@ export const ShareDiskModal: React.FC<Props> = ({
         name: item.name,
         webdav: item.webdav !== false,
         smbName: item.smbName,
+        smbUsername: item.smbPassword ? item.smbUsername || DEFAULT_SMB_USERNAME : undefined,
+        smbPassword: item.smbPassword || undefined,
         port: item.port,
         readOnly: item.readOnly,
         username: item.username,
@@ -316,14 +422,15 @@ export const ShareDiskModal: React.FC<Props> = ({
     }
   }
 
-  const handleCopy = async (url: string) => {
+  const handleCopy = async (text: string, toastKey = 'shareCopied', token?: string) => {
+    const marker = token ?? text
     try {
-      await navigator.clipboard.writeText(url)
-      setCopiedUrl(url)
-      onToast(tr('shareCopied'))
-      setTimeout(() => setCopiedUrl(prev => (prev === url ? null : prev)), 1800)
+      await navigator.clipboard.writeText(text)
+      setCopiedUrl(marker)
+      onToast(tr(toastKey))
+      setTimeout(() => setCopiedUrl(prev => (prev === marker ? null : prev)), 1800)
     } catch {
-      onToast(url)
+      onToast(text)
     }
   }
 
@@ -423,7 +530,88 @@ export const ShareDiskModal: React.FC<Props> = ({
                     </div>
 
                     <div className="space-y-1">
-                      {share.smbAccount && <div className="text-[11px] select-text">SMB · {share.smbAccount}</div>}
+                      {share.smbAccount && (
+                        share.smbPassword ? (
+                          <div className="flex flex-wrap items-center justify-between gap-2 px-2.5 py-1.5 rounded-lg bg-white/80 dark:bg-zinc-900/70 border border-emerald-200/80 dark:border-emerald-900/60 text-[11px]">
+                            <div className="flex flex-wrap items-center gap-x-3 gap-y-1 min-w-0">
+                              <span className="font-semibold text-emerald-700 dark:text-emerald-400">SMB</span>
+                              <span className="inline-flex items-center gap-1">
+                                <span className="text-zinc-500 dark:text-zinc-400">{tr('shareUsernameLabel')}:</span>
+                                <code className="font-mono font-semibold select-all">
+                                  {share.smbUsername || share.smbAccount}
+                                </code>
+                                {share.smbUsername && share.smbAccount !== share.smbUsername && (
+                                  <span className="font-mono text-[10px] text-zinc-400 select-all">
+                                    ({share.smbAccount})
+                                  </span>
+                                )}
+                              </span>
+                              <span className="inline-flex items-center gap-1">
+                                <span className="text-zinc-500 dark:text-zinc-400">{tr('shareSmbPasswordLabel')}:</span>
+                                <code className="font-mono font-semibold select-all">
+                                  {visibleActiveSmbPwds[share.id] ? share.smbPassword : '••••••••'}
+                                </code>
+                              </span>
+                            </div>
+                            <div className="flex items-center gap-1 shrink-0">
+                              <button
+                                type="button"
+                                onClick={() =>
+                                  setVisibleActiveSmbPwds(prev => ({ ...prev, [share.id]: !prev[share.id] }))
+                                }
+                                className="fluent-btn-secondary py-0.5 px-2 text-[11px]"
+                                title={tr(visibleActiveSmbPwds[share.id] ? 'shareHidePassword' : 'shareShowPassword')}
+                              >
+                                {visibleActiveSmbPwds[share.id] ? (
+                                  <EyeOff className="w-3 h-3" />
+                                ) : (
+                                  <Eye className="w-3 h-3" />
+                                )}
+                                {tr(visibleActiveSmbPwds[share.id] ? 'shareHidePassword' : 'shareShowPassword')}
+                              </button>
+                              <button
+                                type="button"
+                                onClick={() =>
+                                  void handleCopy(
+                                    share.smbUsername || share.smbAccount || '',
+                                    'shareCopiedUser',
+                                    `smb-u:${share.id}`,
+                                  )
+                                }
+                                className="fluent-btn-secondary py-0.5 px-2 text-[11px]"
+                              >
+                                {copiedUrl === `smb-u:${share.id}` ? (
+                                  <Check className="w-3 h-3 text-emerald-500" />
+                                ) : (
+                                  <Copy className="w-3 h-3" />
+                                )}
+                                {tr('shareCopyUser')}
+                              </button>
+                              <button
+                                type="button"
+                                onClick={() =>
+                                  void handleCopy(share.smbPassword || '', 'shareCopiedPassword', `smb-p:${share.id}`)
+                                }
+                                className="fluent-btn-secondary py-0.5 px-2 text-[11px]"
+                              >
+                                {copiedUrl === `smb-p:${share.id}` ? (
+                                  <Check className="w-3 h-3 text-emerald-500" />
+                                ) : (
+                                  <Copy className="w-3 h-3" />
+                                )}
+                                {tr('shareCopyPassword')}
+                              </button>
+                            </div>
+                          </div>
+                        ) : (
+                          <div className="text-[11px] select-text">
+                            SMB · <span className="font-mono">{share.smbAccount}</span>
+                            <span className="ml-1.5 text-[10px] text-zinc-500 dark:text-zinc-400">
+                              ({tr('shareSmbWinAccountTag')})
+                            </span>
+                          </div>
+                        )
+                      )}
                       {share.urls.map(url => (
                         <div
                           key={url}
@@ -587,14 +775,153 @@ export const ShareDiskModal: React.FC<Props> = ({
                 })}
               </div>
               {smb && (
-                <div className="space-y-1.5">
+                <div className="rounded-xl p-3 bg-white dark:bg-zinc-900/50 border border-zinc-200/80 dark:border-zinc-800 space-y-2.5">
                   <label className="block text-[11px] text-zinc-500 dark:text-zinc-400">
                     {tr('shareSmbName')}
                     <input type="text" maxLength={80} className="fluent-input w-full mt-1 font-mono"
                       value={smbName} placeholder={suggestedSmbName}
                       onChange={e => setSmbName(e.target.value)} />
                   </label>
-                  <p className="text-[11px] leading-relaxed text-zinc-500 dark:text-zinc-400">{tr('shareSmbHint')}</p>
+
+                  <div className="space-y-1.5">
+                    <div className="text-[11px] font-medium text-zinc-500 dark:text-zinc-400">
+                      {tr('shareSmbAuthLabel')}
+                    </div>
+                    <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setSmbAuthMode('custom')
+                          if (!smbUsername.trim()) setSmbUsername(DEFAULT_SMB_USERNAME)
+                        }}
+                        className={`flex items-center gap-2 px-3 py-2 rounded-xl border text-left transition ${
+                          smbAuthMode === 'custom'
+                            ? 'border-[#0067C0] bg-[#0067C0]/5 text-[#0067C0] dark:border-[#60CDFF] dark:bg-[#60CDFF]/10 dark:text-[#60CDFF]'
+                            : 'border-zinc-200 dark:border-zinc-700/80 hover:bg-zinc-50 dark:hover:bg-zinc-800/40'
+                        }`}
+                      >
+                        <KeyRound className="w-3.5 h-3.5 shrink-0" />
+                        <span className="font-semibold text-[11px] truncate">{tr('shareSmbAuthCustom')}</span>
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => setSmbAuthMode('windows')}
+                        className={`flex items-center gap-2 px-3 py-2 rounded-xl border text-left transition ${
+                          smbAuthMode === 'windows'
+                            ? 'border-[#0067C0] bg-[#0067C0]/5 text-[#0067C0] dark:border-[#60CDFF] dark:bg-[#60CDFF]/10 dark:text-[#60CDFF]'
+                            : 'border-zinc-200 dark:border-zinc-700/80 hover:bg-zinc-50 dark:hover:bg-zinc-800/40'
+                        }`}
+                      >
+                        <Lock className="w-3.5 h-3.5 shrink-0" />
+                        <span className="font-semibold text-[11px] truncate">{tr('shareSmbAuthWindows')}</span>
+                      </button>
+                    </div>
+                  </div>
+
+                  {smbAuthMode === 'custom' ? (
+                    <div className="space-y-2">
+                      <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
+                        <div>
+                          <label className="block text-[11px] font-medium text-zinc-500 dark:text-zinc-400 mb-1">
+                            {tr('shareSmbUserLabel')}
+                          </label>
+                          <div className="flex items-center gap-1">
+                            <input
+                              type="text"
+                              maxLength={20}
+                              className="fluent-input w-full font-mono"
+                              value={smbUsername}
+                              onChange={e => setSmbUsername(e.target.value)}
+                              placeholder={DEFAULT_SMB_USERNAME}
+                            />
+                            <button
+                              type="button"
+                              onClick={() =>
+                                void handleCopy(
+                                  smbUsername.trim() || DEFAULT_SMB_USERNAME,
+                                  'shareCopiedUser',
+                                  'form-smb-user',
+                                )
+                              }
+                              className="fluent-btn-secondary px-2 py-1.5 shrink-0"
+                              title={tr('shareCopyUser')}
+                            >
+                              {copiedUrl === 'form-smb-user' ? (
+                                <Check className="w-3.5 h-3.5 text-emerald-500" />
+                              ) : (
+                                <Copy className="w-3.5 h-3.5" />
+                              )}
+                            </button>
+                          </div>
+                        </div>
+
+                        <div>
+                          <label className="block text-[11px] font-medium text-zinc-500 dark:text-zinc-400 mb-1">
+                            {tr('shareSmbPasswordLabel')}
+                          </label>
+                          <div className="flex items-center gap-1">
+                            <div className="relative flex-1">
+                              <input
+                                type={showSmbPwd ? 'text' : 'password'}
+                                maxLength={127}
+                                className="fluent-input w-full pr-7 font-mono"
+                                value={smbPassword}
+                                onChange={e => setSmbPassword(e.target.value)}
+                                placeholder={tr('shareSmbPasswordPlaceholder')}
+                              />
+                              <button
+                                type="button"
+                                onClick={() => setShowSmbPwd(v => !v)}
+                                className="absolute right-2 top-1/2 -translate-y-1/2 text-zinc-400 hover:text-zinc-600 dark:hover:text-zinc-200"
+                                title={tr(showSmbPwd ? 'shareHidePassword' : 'shareShowPassword')}
+                              >
+                                {showSmbPwd ? <EyeOff className="w-3.5 h-3.5" /> : <Eye className="w-3.5 h-3.5" />}
+                              </button>
+                            </div>
+                            {smbPassword && (
+                              <button
+                                type="button"
+                                onClick={() =>
+                                  void handleCopy(smbPassword, 'shareCopiedPassword', 'form-smb-pwd')
+                                }
+                                className="fluent-btn-secondary px-2 py-1.5 shrink-0"
+                                title={tr('shareCopyPassword')}
+                              >
+                                {copiedUrl === 'form-smb-pwd' ? (
+                                  <Check className="w-3.5 h-3.5 text-emerald-500" />
+                                ) : (
+                                  <Copy className="w-3.5 h-3.5" />
+                                )}
+                              </button>
+                            )}
+                            <button
+                              type="button"
+                              onClick={() => {
+                                setSmbPassword(generateRandomPassword(10))
+                                setShowSmbPwd(true)
+                              }}
+                              className="fluent-btn-secondary px-2 py-1.5 shrink-0"
+                              title={tr('shareGenPassword')}
+                            >
+                              <KeyRound className="w-3.5 h-3.5" />
+                            </button>
+                          </div>
+                        </div>
+                      </div>
+                      <p className="text-[11px] leading-relaxed text-zinc-500 dark:text-zinc-400">
+                        {tr('shareSmbCustomHint')}
+                      </p>
+                      {/^[cC]:\\Users\\/i.test(effectiveRootPath.trim()) && (
+                        <p className="text-[11px] leading-relaxed text-amber-600 dark:text-amber-400">
+                          {tr('shareSmbUserProfileWarn')}
+                        </p>
+                      )}
+                    </div>
+                  ) : (
+                    <p className="text-[11px] leading-relaxed text-zinc-500 dark:text-zinc-400">
+                      {tr('shareSmbHint')}
+                    </p>
+                  )}
                 </div>
               )}
             </fieldset>

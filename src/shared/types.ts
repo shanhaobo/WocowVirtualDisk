@@ -21,6 +21,8 @@ export interface VolumeInfo {
 export interface ShareProtocols {
   webdav?: boolean
   smbName?: string
+  smbUsername?: string
+  smbPassword?: string
 }
 
 export interface DiskShareConfig extends ShareProtocols {

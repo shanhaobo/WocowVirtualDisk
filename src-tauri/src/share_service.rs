@@ -170,6 +170,30 @@ impl ShareService {
         if let Some(name) = &protocols.smb_name {
             crate::smb::validate_name(name)?;
         }
+        let smb_auth = if protocols.smb_name.is_some() {
+            match (&protocols.smb_username, &protocols.smb_password) {
+                (_, Some(pwd)) if !pwd.is_empty() => {
+                    let raw_user = protocols
+                        .smb_username
+                        .as_deref()
+                        .unwrap_or(crate::smb::DEFAULT_SMB_USER);
+                    let clean_user = crate::smb::validate_credentials(raw_user, pwd)?;
+                    crate::smb::SmbAuth::Custom {
+                        username: clean_user,
+                        password: pwd.clone(),
+                    }
+                }
+                (Some(_), _) | (_, Some(_)) => {
+                    return Err(
+                        "请设置 SMB 独立访问密码（Windows 默认禁止空密码通过局域网访问 SMB）"
+                            .into(),
+                    );
+                }
+                (None, None) => crate::smb::SmbAuth::CurrentUser,
+            }
+        } else {
+            crate::smb::SmbAuth::CurrentUser
+        };
 
         let mut running = self.running.lock().await;
         let previous = self.get_active_share(&key);
@@ -199,12 +223,17 @@ impl ShareService {
             None
         };
 
+        let prev_smb_auth = running
+            .get(&key)
+            .and_then(|r| r.smb.as_ref())
+            .map(|s| &s.auth);
         let same_name = previous
             .as_ref()
             .and_then(|p| p.protocols.smb_name.as_ref())
             .zip(protocols.smb_name.as_ref())
             .is_some_and(|(a, b)| a.to_lowercase() == b.to_lowercase());
         let reuse_smb = same_name
+            && prev_smb_auth == Some(&smb_auth)
             && previous
                 .as_ref()
                 .is_some_and(|p| p.read_only == read_only && p.root_path == root_path);
@@ -212,7 +241,7 @@ impl ShareService {
             // For a rename, provision the new name before releasing the old one.
             let mut next = match &protocols.smb_name {
                 Some(name) if !same_name => {
-                    Some(crate::smb::SmbLease::start(name, &root_path, read_only).await?)
+                    Some(crate::smb::SmbLease::start(name, &root_path, read_only, &smb_auth).await?)
                 }
                 _ => None,
             };
@@ -224,7 +253,7 @@ impl ShareService {
                 // change accurately, retaining any independently running WebDAV.
                 running.get_mut(&key).unwrap().smb = None;
                 let name = protocols.smb_name.as_deref().unwrap();
-                match crate::smb::SmbLease::start(name, &root_path, read_only).await {
+                match crate::smb::SmbLease::start(name, &root_path, read_only, &smb_auth).await {
                     Ok(lease) => next = Some(lease),
                     Err(e) => {
                         let mut active = self.active.write().unwrap();
@@ -233,6 +262,8 @@ impl ShareService {
                             running.remove(&key);
                         } else if let Some(info) = active.get_mut(&key) {
                             info.protocols.smb_name = None;
+                            info.protocols.smb_username = None;
+                            info.protocols.smb_password = None;
                             info.smb_account = None;
                             info.urls.retain(|u| u.starts_with("http://"));
                         }
@@ -242,13 +273,71 @@ impl ShareService {
             }
             running.entry(key.clone()).or_default().smb = next;
         }
+        if protocols.smb_name.is_some() {
+            if let crate::smb::SmbAuth::Custom {
+                ref username,
+                ref password,
+            } = smb_auth
+            {
+                for (other_k, other_run) in running.iter_mut() {
+                    if other_k != &key {
+                        if let Some(ref mut lease) = other_run.smb {
+                            if let crate::smb::SmbAuth::Custom {
+                                username: ref u,
+                                password: ref mut p,
+                            } = lease.auth
+                            {
+                                if u.eq_ignore_ascii_case(username) {
+                                    *p = password.clone();
+                                }
+                            }
+                        }
+                    }
+                }
+                let mut active_guard = self.active.write().unwrap();
+                for (other_k, other_info) in active_guard.iter_mut() {
+                    if other_k != &key
+                        && other_info
+                            .protocols
+                            .smb_username
+                            .as_deref()
+                            .is_some_and(|u| u.eq_ignore_ascii_case(username))
+                    {
+                        other_info.protocols.smb_password = Some(password.clone());
+                    }
+                }
+            }
+        }
         let current = running.entry(key.clone()).or_default();
         let clean_user = if username.trim().is_empty() {
             "wocow".to_string()
         } else {
             username.trim().to_string()
         };
-        let auth_enabled = protocols.webdav && !password.is_empty();
+        let active_protocols = match (&protocols.smb_name, &smb_auth) {
+            (Some(name), crate::smb::SmbAuth::Custom { username, password }) => {
+                crate::models::ShareProtocols {
+                    webdav: protocols.webdav,
+                    smb_name: Some(name.clone()),
+                    smb_username: Some(username.clone()),
+                    smb_password: Some(password.clone()),
+                }
+            }
+            (Some(name), crate::smb::SmbAuth::CurrentUser) => crate::models::ShareProtocols {
+                webdav: protocols.webdav,
+                smb_name: Some(name.clone()),
+                smb_username: None,
+                smb_password: None,
+            },
+            (None, _) => crate::models::ShareProtocols {
+                webdav: protocols.webdav,
+                smb_name: None,
+                smb_username: None,
+                smb_password: None,
+            },
+        };
+        let auth_enabled =
+            (protocols.webdav && !password.is_empty()) || active_protocols.smb_password.is_some();
         if protocols.webdav {
             let ctx = Arc::new(ShareContext {
                 disk_name: display_name.clone(),
@@ -270,10 +359,10 @@ impl ShareService {
         }
         let actual_port = current.dav.as_ref().map_or(port, |d| d.port);
         let mut urls = Vec::new();
-        if let Some(name) = &protocols.smb_name {
+        if let Some(name) = &active_protocols.smb_name {
             urls.extend(build_smb_urls(name));
         }
-        if protocols.webdav {
+        if active_protocols.webdav {
             urls.extend(build_share_urls(actual_port));
         }
         let info = ActiveShareInfo {
@@ -281,7 +370,7 @@ impl ShareService {
             name: display_name,
             root_path,
             disk_id,
-            protocols,
+            protocols: active_protocols,
             smb_account: current.smb.as_ref().map(|s| s.account.clone()),
             port: actual_port,
             read_only,
@@ -1699,9 +1788,13 @@ mod tests {
         saved.protocols = ShareProtocols {
             webdav: false,
             smb_name: Some("MHW".into()),
+            smb_username: Some("wocow_smb".into()),
+            smb_password: Some("Secret123".into()),
         };
         let json = serde_json::to_value(&saved).unwrap();
         assert_eq!(json["smbName"], "MHW");
+        assert_eq!(json["smbUsername"], "wocow_smb");
+        assert_eq!(json["smbPassword"], "Secret123");
         assert_eq!(json["webdav"], false);
         let restored: SavedPathShare = serde_json::from_value(json).unwrap();
         assert_eq!(restored.protocols, saved.protocols);
@@ -1715,7 +1808,7 @@ mod tests {
         let sample = std::env::temp_dir().join(format!("wvd-dual-{}", Uuid::new_v4()));
         fs::create_dir_all(&sample).unwrap();
         fs::write(sample.join("hello.txt"), "test-data").unwrap();
-        let start = |webdav, name: Option<&str>, port| {
+        let start_with_auth = |webdav, name: Option<&str>, smb_user: Option<&str>, smb_pwd: Option<&str>, port| {
             svc.start_share(
                 "demo".into(),
                 None,
@@ -1728,14 +1821,20 @@ mod tests {
                 ShareProtocols {
                     webdav,
                     smb_name: name.map(String::from),
+                    smb_username: smb_user.map(String::from),
+                    smb_password: smb_pwd.map(String::from),
                 },
                 false,
             )
+        };
+        let start = |webdav, name: Option<&str>, port| {
+            start_with_auth(webdav, name, None, None, port)
         };
         let test_name = format!("WVDTest-{}", Uuid::new_v4());
         let dav = start(true, None, 0).await.unwrap();
         assert!(start(false, None, dav.port).await.is_err());
         assert!(start(true, Some("bad/name"), dav.port).await.is_err());
+        assert!(start_with_auth(true, Some(&test_name), Some("wocow_smb"), Some(""), dav.port).await.is_err());
         let occupied = TcpListener::bind("127.0.0.1:0").await.unwrap();
         assert!(start(
             true,
@@ -1749,6 +1848,34 @@ mod tests {
         assert!(dual.urls[0].starts_with(r"\\") && dual.urls[0].ends_with(&test_name));
         assert!(dual.urls.iter().any(|u| u.starts_with("http://")));
         assert!(dual.smb_account.is_some());
+        assert!(dual.protocols.smb_password.is_none());
+
+        // Switch active SMB share from Windows caller account to dedicated custom SMB password
+        if std::env::var("WVD_LIVE_SMB_TEST").as_deref() != Ok("1") {
+            let custom_smb = start_with_auth(
+                true,
+                Some(&test_name),
+                Some(""),
+                Some("Pass12345"),
+                dav.port,
+            )
+            .await
+            .unwrap();
+            assert_eq!(
+                custom_smb.smb_account.as_deref(),
+                Some(r"TEST\wocow_smb")
+            );
+            assert_eq!(
+                custom_smb.protocols.smb_username.as_deref(),
+                Some("wocow_smb")
+            );
+            assert_eq!(
+                custom_smb.protocols.smb_password.as_deref(),
+                Some("Pass12345")
+            );
+            assert!(custom_smb.auth_enabled);
+        }
+
         if std::env::var("WVD_LIVE_SMB_TEST").as_deref() == Ok("1") {
             let remote = Path::new(&dual.urls[0]).join("hello.txt");
             assert_eq!(fs::read_to_string(&remote).unwrap(), "test-data");

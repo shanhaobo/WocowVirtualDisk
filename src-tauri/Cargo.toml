@@ -1,6 +1,6 @@
 [package]
 name = "wocow-virtual-disk"
-version = "2.2.0"
+version = "2.3.2"
 description = "Windows 虚拟磁盘管理器（支持 VHDX/VHD/ISO 管理、静默预览与离线索引）"
 authors = ["Wocow"]
 edition = "2021"

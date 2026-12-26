@@ -1,4 +1,5 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react'
+import pkg from '../package.json'
 import {
   ArrowLeftRight,
   Disc,
@@ -434,7 +435,12 @@ export default function App() {
             <HardDrive className="w-4 h-4" />
           </div>
           <div className="leading-tight">
-            <div className="text-xs font-bold tracking-tight">WocowVirtualDisk</div>
+            <div className="flex items-center gap-1.5">
+              <span className="text-xs font-bold tracking-tight">WocowVirtualDisk</span>
+              <span className="px-1.5 py-0.5 rounded bg-zinc-100 dark:bg-zinc-800 font-mono text-[10px] text-zinc-500 dark:text-zinc-400">
+                v{pkg.version}
+              </span>
+            </div>
             <div className="text-[10px] text-zinc-400">{tr('appSubtitle')}</div>
           </div>
         </div>

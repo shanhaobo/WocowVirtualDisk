@@ -1,6 +1,6 @@
 {
   "name": "wocow-virtual-disk",
-  "version": "2.2.0",
+  "version": "2.3.2",
   "private": true,
   "productName": "WocowVirtualDisk",
   "description": "Windows 虚拟磁盘管理器（支持 VHDX/VHD/ISO 管理、静默预览与离线索引）",
@@ -11,10 +11,13 @@
     "dev": "tauri dev",
     "build:helper": "C:\\Windows\\Microsoft.NET\\Framework64\\v4.0.30319\\csc.exe /nologo /target:winexe /optimize+ /platform:x64 /win32icon:resources\\icon.ico /r:System.dll /r:System.Core.dll /r:System.Management.dll /r:System.Web.Extensions.dll /out:resources\\WocowDiskHelper.exe native\\WocowDiskHelper.cs",
     "build:renderer": "vite build",
-    "build": "npm run build:helper && npm run build:renderer && cargo build --manifest-path src-tauri/Cargo.toml",
+    "version:feature": "node scripts/version.mjs minor",
+    "version:build": "node scripts/version.mjs build",
+    "version:set": "node scripts/version.mjs set",
+    "build": "node scripts/version.mjs build --if-local && npm run build:helper && npm run build:renderer && cargo build --manifest-path src-tauri/Cargo.toml",
     "typecheck": "tsc --noEmit",
     "test": "cargo test --manifest-path src-tauri/Cargo.toml",
-    "dist": "tauri build --no-bundle && node -e \"const fs=require('fs');const pkg=JSON.parse(fs.readFileSync('package.json','utf8'));fs.mkdirSync('release',{recursive:true});fs.copyFileSync('src-tauri/target/release/WocowVirtualDisk.exe',`release/WocowVirtualDisk-${pkg.version}-x64.exe`)\""
+    "dist": "node scripts/version.mjs build --if-local && tauri build --no-bundle && node -e \"const fs=require('fs');const pkg=JSON.parse(fs.readFileSync('package.json','utf8'));fs.mkdirSync('release',{recursive:true});fs.copyFileSync('src-tauri/target/release/WocowVirtualDisk.exe',`release/WocowVirtualDisk-${pkg.version}-x64.exe`)\""
   },
   "dependencies": {
     "@tauri-apps/api": "^2.13.0",

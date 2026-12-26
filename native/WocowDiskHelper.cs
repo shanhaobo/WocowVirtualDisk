@@ -14,6 +14,7 @@ using System.Text;
 using System.Text.RegularExpressions;
 using System.Threading;
 using System.Web.Script.Serialization;
+using Microsoft.Win32;
 
 [assembly: AssemblyTitle("WocowVirtualDisk Helper")]
 [assembly: AssemblyDescription("WocowVirtualDisk Native Disk Management Helper")]
@@ -1750,6 +1751,8 @@ namespace WocowVirtualDisk {
     internal static class SmbLease {
         private const string Namespace = @"root\Microsoft\Windows\SMB";
         private const string MarkerPrefix = "WocowVirtualDisk ";
+        private const string ManagedUserComment = "WocowVirtualDisk Managed SMB Account";
+        private const uint ManagedUserFlags = 0x0001u | 0x0200u | 0x10000u | 0x0040u; // UF_SCRIPT | UF_NORMAL_ACCOUNT | UF_DONT_EXPIRE_PASSWD | UF_PASSWD_CANT_CHANGE
 
         [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)]
         private struct WIN32_FIND_DATAW {
@@ -1767,6 +1770,50 @@ namespace WocowVirtualDisk {
             public string cAlternateFileName;
         }
 
+        [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)]
+        private struct USER_INFO_1 {
+            public string usri1_name;
+            public string usri1_password;
+            public uint usri1_password_age;
+            public uint usri1_priv;
+            public string usri1_home_dir;
+            public string usri1_comment;
+            public uint usri1_flags;
+            public string usri1_script_path;
+        }
+
+        [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)]
+        private struct USER_INFO_1003 {
+            public string usri1003_password;
+        }
+
+        [StructLayout(LayoutKind.Sequential)]
+        private struct USER_INFO_1008 {
+            public uint usri1008_flags;
+        }
+
+        [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)]
+        private struct LOCALGROUP_MEMBERS_INFO_3 {
+            public string lgrmi3_domainandname;
+        }
+
+        [StructLayout(LayoutKind.Sequential)]
+        private struct LSA_UNICODE_STRING {
+            public ushort Length;
+            public ushort MaximumLength;
+            public IntPtr Buffer;
+        }
+
+        [StructLayout(LayoutKind.Sequential)]
+        private struct LSA_OBJECT_ATTRIBUTES {
+            public int Length;
+            public IntPtr RootDirectory;
+            public IntPtr ObjectName;
+            public uint Attributes;
+            public IntPtr SecurityDescriptor;
+            public IntPtr SecurityQualityOfService;
+        }
+
         [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
         private static extern IntPtr FindFirstFileW(string lpFileName, out WIN32_FIND_DATAW lpFindFileData);
 
@@ -1776,8 +1823,199 @@ namespace WocowVirtualDisk {
         [DllImport("netapi32.dll", CharSet = CharSet.Unicode)]
         private static extern int NetShareDel(string servername, string netname, int reserved);
 
+        [DllImport("netapi32.dll")]
+        private static extern int NetApiBufferFree(IntPtr Buffer);
+
+        [DllImport("netapi32.dll", CharSet = CharSet.Unicode)]
+        private static extern int NetUserGetInfo(string servername, string username, uint level, out IntPtr bufptr);
+
+        [DllImport("netapi32.dll", CharSet = CharSet.Unicode)]
+        private static extern int NetUserAdd(string servername, uint level, ref USER_INFO_1 buf, out uint parm_err);
+
+        [DllImport("netapi32.dll", CharSet = CharSet.Unicode)]
+        private static extern int NetUserSetInfo(string servername, string username, uint level, ref USER_INFO_1003 buf, out uint parm_err);
+
+        [DllImport("netapi32.dll", CharSet = CharSet.Unicode)]
+        private static extern int NetUserSetInfo(string servername, string username, uint level, ref USER_INFO_1008 buf, out uint parm_err);
+
+        [DllImport("netapi32.dll", CharSet = CharSet.Unicode)]
+        private static extern int NetLocalGroupAddMembers(string servername, string groupname, uint level, ref LOCALGROUP_MEMBERS_INFO_3 buf, uint totalentries);
+
+        [DllImport("advapi32.dll")]
+        private static extern uint LsaOpenPolicy(IntPtr SystemName, ref LSA_OBJECT_ATTRIBUTES ObjectAttributes, uint DesiredAccess, out IntPtr PolicyHandle);
+
+        [DllImport("advapi32.dll")]
+        private static extern uint LsaAddAccountRights(IntPtr PolicyHandle, byte[] AccountSid, [In] LSA_UNICODE_STRING[] UserRights, uint CountOfRights);
+
+        [DllImport("advapi32.dll")]
+        private static extern uint LsaClose(IntPtr ObjectHandle);
+
+        private static readonly HashSet<string> ReservedAccountNames = new HashSet<string>(StringComparer.OrdinalIgnoreCase) {
+            "administrator", "admin", "guest", "defaultaccount", "wdagutilityaccount",
+            "system", "localservice", "networkservice", "everyone", "users",
+            "authenticated users", "anonymous", "krbtgt", "none", "homegroupuser$"
+        };
+
         private static string Decode(string value) {
             return Encoding.UTF8.GetString(Convert.FromBase64String(value));
+        }
+
+        private static string ReadPipeLine(Stream stream) {
+            var bytes = new List<byte>(128);
+            while (true) {
+                int b = stream.ReadByte();
+                if (b < 0) return bytes.Count == 0 ? null : Encoding.UTF8.GetString(bytes.ToArray());
+                if (b == '\n') break;
+                if (b != '\r') bytes.Add((byte)b);
+                if (bytes.Count > 16384) throw new InvalidOperationException("Invalid SMB pipe handshake.");
+            }
+            return Encoding.UTF8.GetString(bytes.ToArray());
+        }
+
+        private static void ThrowFriendlyNetUserError(int err, string username) {
+            if (err == 2245 || err == 1325 || err == 1324) {
+                throw new InvalidOperationException(
+                    "SMB 密码不符合当前系统的密码安全策略（错误码 " + err + "）：请使用至少 8 位且包含大小写字母和数字的密码，或点击「随机生成」。");
+            }
+            if (err == 2202) {
+                throw new InvalidOperationException(
+                    "SMB 专用用户名 \"" + username + "\" 无效（不能与计算机名相同或包含保留符号），请更换名称（如 wocow_smb）。");
+            }
+            throw new Win32Exception(err);
+        }
+
+        private static void HideFromWelcomeScreen(string username) {
+            try {
+                using (var hklm = RegistryKey.OpenBaseKey(RegistryHive.LocalMachine, RegistryView.Registry64))
+                using (var key = hklm.CreateSubKey(@"SOFTWARE\Microsoft\Windows NT\CurrentVersion\Winlogon\SpecialAccounts\UserList")) {
+                    if (key != null) {
+                        key.SetValue(username, 0, RegistryValueKind.DWord);
+                    }
+                }
+            } catch {}
+        }
+
+        private static void ConfigureSmbLogonRights(string username) {
+            IntPtr policy = IntPtr.Zero;
+            var allocated = new List<IntPtr>(3);
+            try {
+                var ntAcc = new NTAccount(Environment.MachineName, username);
+                var sid = (SecurityIdentifier)ntAcc.Translate(typeof(SecurityIdentifier));
+                byte[] sidBytes = new byte[sid.BinaryLength];
+                sid.GetBinaryForm(sidBytes, 0);
+
+                var attrs = new LSA_OBJECT_ATTRIBUTES();
+                attrs.Length = Marshal.SizeOf(typeof(LSA_OBJECT_ATTRIBUTES));
+                // POLICY_LOOKUP_NAMES (0x800) | POLICY_CREATE_ACCOUNT (0x10)
+                if (LsaOpenPolicy(IntPtr.Zero, ref attrs, 0x00000810u, out policy) != 0u || policy == IntPtr.Zero) {
+                    return;
+                }
+
+                string[] rightNames = new string[] {
+                    "SeNetworkLogonRight",
+                    "SeDenyInteractiveLogonRight",
+                    "SeDenyRemoteInteractiveLogonRight"
+                };
+                var rights = new LSA_UNICODE_STRING[rightNames.Length];
+                for (int i = 0; i < rightNames.Length; i++) {
+                    string r = rightNames[i];
+                    IntPtr ptr = Marshal.StringToHGlobalUni(r);
+                    allocated.Add(ptr);
+                    rights[i] = new LSA_UNICODE_STRING {
+                        Length = (ushort)(r.Length * 2),
+                        MaximumLength = (ushort)((r.Length + 1) * 2),
+                        Buffer = ptr
+                    };
+                }
+                LsaAddAccountRights(policy, sidBytes, rights, (uint)rights.Length);
+            } catch {
+            } finally {
+                for (int i = 0; i < allocated.Count; i++) {
+                    Marshal.FreeHGlobal(allocated[i]);
+                }
+                if (policy != IntPtr.Zero) LsaClose(policy);
+            }
+        }
+
+        private static void EnsureInBuiltinUsersGroup(string username) {
+            try {
+                var usersSid = new SecurityIdentifier(WellKnownSidType.BuiltinUsersSid, null);
+                string fullGroup = ((NTAccount)usersSid.Translate(typeof(NTAccount))).Value;
+                int slash = fullGroup.IndexOf('\\');
+                string localGroup = slash >= 0 ? fullGroup.Substring(slash + 1) : fullGroup;
+                var member = new LOCALGROUP_MEMBERS_INFO_3 { lgrmi3_domainandname = username };
+                NetLocalGroupAddMembers(null, localGroup, 3u, ref member, 1u);
+            } catch {}
+        }
+
+        private static string EnsureManagedSmbUser(string rawUser, string password, string callerAccount) {
+            string username = (rawUser ?? "").Trim();
+            if (username.Length < 1 || username.Length > 20 ||
+                !Regex.IsMatch(username, @"^[A-Za-z0-9_-]+$") ||
+                Regex.IsMatch(username, @"^[0-9]+$")) {
+                throw new ArgumentException("SMB 专用用户名须为 1–20 位字母、数字、下划线或连字符，且不能全为数字。");
+            }
+            if (ReservedAccountNames.Contains(username) ||
+                string.Equals(username, Environment.MachineName, StringComparison.OrdinalIgnoreCase)) {
+                throw new ArgumentException("SMB 专用用户名 \"" + username + "\" 为系统保留名称，请使用其他名称（如 wocow_smb）。");
+            }
+            if (!string.IsNullOrEmpty(callerAccount)) {
+                int slash = callerAccount.IndexOf('\\');
+                string callerShort = slash >= 0 ? callerAccount.Substring(slash + 1) : callerAccount;
+                if (string.Equals(username, callerShort, StringComparison.OrdinalIgnoreCase)) {
+                    throw new ArgumentException("SMB 专用用户名不能与当前登录的 Windows 账户同名，请使用独立名称（如 wocow_smb）。");
+                }
+            }
+            if (string.IsNullOrEmpty(password) || password.Length > 127) {
+                throw new ArgumentException("请设置 1–127 位的 SMB 独立访问密码（Windows 默认禁止空密码通过局域网访问 SMB）。");
+            }
+
+            IntPtr infoPtr = IntPtr.Zero;
+            int getErr = NetUserGetInfo(null, username, 1u, out infoPtr);
+            if (getErr == 0) {
+                string existingComment = "";
+                try {
+                    var existing = (USER_INFO_1)Marshal.PtrToStructure(infoPtr, typeof(USER_INFO_1));
+                    existingComment = existing.usri1_comment ?? "";
+                } finally {
+                    if (infoPtr != IntPtr.Zero) NetApiBufferFree(infoPtr);
+                }
+
+                if (!existingComment.StartsWith(ManagedUserComment, StringComparison.Ordinal)) {
+                    throw new InvalidOperationException(
+                        "系统中已存在同名本地账户 \"" + username + "\"（非本软件创建），为保护系统安全不会修改其密码，请更换其他 SMB 专用用户名（如 wocow_smb）。");
+                }
+
+                var pwdInfo = new USER_INFO_1003 { usri1003_password = password };
+                uint parmErr;
+                int setPwdErr = NetUserSetInfo(null, username, 1003u, ref pwdInfo, out parmErr);
+                if (setPwdErr != 0) ThrowFriendlyNetUserError(setPwdErr, username);
+
+                var flagsInfo = new USER_INFO_1008 { usri1008_flags = ManagedUserFlags };
+                NetUserSetInfo(null, username, 1008u, ref flagsInfo, out parmErr);
+            } else if (getErr == 2221) { // NERR_UserNotFound
+                var newUser = new USER_INFO_1 {
+                    usri1_name = username,
+                    usri1_password = password,
+                    usri1_password_age = 0u,
+                    usri1_priv = 1u, // USER_PRIV_USER
+                    usri1_home_dir = null,
+                    usri1_comment = ManagedUserComment,
+                    usri1_flags = ManagedUserFlags,
+                    usri1_script_path = null
+                };
+                uint parmErr;
+                int addErr = NetUserAdd(null, 1u, ref newUser, out parmErr);
+                if (addErr != 0) ThrowFriendlyNetUserError(addErr, username);
+            } else {
+                ThrowFriendlyNetUserError(getErr, username);
+            }
+
+            EnsureInBuiltinUsersGroup(username);
+            HideFromWelcomeScreen(username);
+            ConfigureSmbLogonRights(username);
+
+            return Environment.MachineName + "\\" + username;
         }
 
         private static bool PipeExists(string pipeShortName) {
@@ -1821,24 +2059,37 @@ namespace WocowVirtualDisk {
             }
         }
 
-        private static void Create(string name, string path, string account, bool readOnly, string marker) {
+        private static void InvokeCreateShare(ManagementClass cls, string name, string fullPath, string marker, bool readOnly, string[] accounts) {
+            using (var input = cls.GetMethodParameters("CreateShare")) {
+                input["Name"] = name;
+                input["Path"] = fullPath;
+                input["Description"] = marker;
+                input["Temporary"] = true;
+                input[readOnly ? "ReadAccess" : "ChangeAccess"] = accounts;
+                using (var result = cls.InvokeMethod("CreateShare", input, null)) {
+                    uint status = Convert.ToUInt32(result["ReturnValue"]);
+                    if (status != 0) throw new Win32Exception(unchecked((int)status));
+                }
+            }
+        }
+
+        private static void Create(string name, string path, string[] accounts, bool readOnly, string marker) {
             if (String.IsNullOrWhiteSpace(name) || name.Length > 80 || name.EndsWith("$") ||
                 name.EndsWith(".") || name != name.Trim() || Regex.IsMatch(name, @"[\\/:*?""<>|,;+=\[\]\x00-\x1f]"))
                 throw new ArgumentException("Invalid SMB share name.");
             if (!Regex.IsMatch(path, @"^[a-zA-Z]:\\") || !Directory.Exists(path) ||
                 new DriveInfo(path.Substring(0, 1)).DriveType == DriveType.Network)
                 throw new ArgumentException("SMB requires a local drive or directory.");
+            string fullPath = Path.GetFullPath(path);
             using (var cls = new ManagementClass(Namespace, "MSFT_SmbShare", null)) {
                 CleanupOrCheckConflict(cls, name);
-                using (var input = cls.GetMethodParameters("CreateShare")) {
-                    input["Name"] = name;
-                    input["Path"] = Path.GetFullPath(path);
-                    input["Description"] = marker;
-                    input["Temporary"] = true;
-                    input[readOnly ? "ReadAccess" : "ChangeAccess"] = new string[] { account };
-                    using (var result = cls.InvokeMethod("CreateShare", input, null)) {
-                        uint status = Convert.ToUInt32(result["ReturnValue"]);
-                        if (status != 0) throw new Win32Exception(unchecked((int)status));
+                try {
+                    InvokeCreateShare(cls, name, fullPath, marker, readOnly, accounts);
+                } catch {
+                    if (accounts != null && accounts.Length > 1) {
+                        InvokeCreateShare(cls, name, fullPath, marker, readOnly, new string[] { accounts[0] });
+                    } else {
+                        throw;
                     }
                 }
             }
@@ -1868,12 +2119,39 @@ namespace WocowVirtualDisk {
                 using (var writer = new StreamWriter(pipe, new UTF8Encoding(false))) {
                     writer.AutoFlush = true;
                     string name = Decode(opts["share-name"]);
-                    string account = Decode(opts["caller"]);
+                    string callerAccount = Decode(opts["caller"]);
                     bool created = false;
                     try {
-                        Create(name, Decode(opts["share-path"]), account, opts["mode"] != "change", marker);
+                        string authLine = ReadPipeLine(pipe);
+                        if (string.IsNullOrEmpty(authLine)) {
+                            throw new InvalidOperationException("Missing SMB authentication handshake.");
+                        }
+                        string primaryAccount;
+                        string[] accessAccounts;
+                        if (string.Equals(authLine, "CALLER", StringComparison.Ordinal)) {
+                            primaryAccount = callerAccount;
+                            accessAccounts = new string[] { callerAccount };
+                        } else if (authLine.StartsWith("CUSTOM ", StringComparison.Ordinal)) {
+                            string[] parts = authLine.Split(' ');
+                            if (parts.Length != 3) {
+                                throw new InvalidOperationException("Malformed SMB custom credentials.");
+                            }
+                            string customUser = Decode(parts[1]);
+                            string customPassword = Decode(parts[2]);
+                            primaryAccount = EnsureManagedSmbUser(customUser, customPassword, callerAccount);
+                            if (!string.IsNullOrWhiteSpace(callerAccount) &&
+                                !string.Equals(callerAccount, primaryAccount, StringComparison.OrdinalIgnoreCase)) {
+                                accessAccounts = new string[] { primaryAccount, callerAccount };
+                            } else {
+                                accessAccounts = new string[] { primaryAccount };
+                            }
+                        } else {
+                            throw new InvalidOperationException("Unsupported SMB auth mode.");
+                        }
+
+                        Create(name, Decode(opts["share-path"]), accessAccounts, opts["mode"] != "change", marker);
                         created = true;
-                        writer.WriteLine("OK " + account);
+                        writer.WriteLine("OK " + primaryAccount);
                         // Only a stop signal is accepted. Never execute commands from the pipe.
                         while (pipe.ReadByte() >= 0) {
                             try {

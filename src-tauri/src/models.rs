@@ -53,6 +53,10 @@ pub struct ShareProtocols {
     pub webdav: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub smb_name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub smb_username: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub smb_password: Option<String>,
 }
 
 impl Default for ShareProtocols {
@@ -60,6 +64,8 @@ impl Default for ShareProtocols {
         Self {
             webdav: true,
             smb_name: None,
+            smb_username: None,
+            smb_password: None,
         }
     }
 }

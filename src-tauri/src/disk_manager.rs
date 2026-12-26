@@ -1132,8 +1132,20 @@ impl DiskManager {
                     )
                     .await?;
 
+                let mut persisted_protocols = info.protocols.clone();
+                if persisted_protocols.smb_name.is_none() {
+                    let prev_sc = disk.share_config.as_ref();
+                    persisted_protocols.smb_username = options
+                        .protocols
+                        .smb_username
+                        .or_else(|| prev_sc.and_then(|c| c.protocols.smb_username.clone()));
+                    persisted_protocols.smb_password = options
+                        .protocols
+                        .smb_password
+                        .or_else(|| prev_sc.and_then(|c| c.protocols.smb_password.clone()));
+                }
                 let saved_cfg = DiskShareConfig {
-                    protocols: options.protocols,
+                    protocols: persisted_protocols,
                     port: info.port,
                     read_only: effective_ro,
                     username: info.username.clone(),
@@ -1147,6 +1159,12 @@ impl DiskManager {
                         ..Default::default()
                     },
                 );
+                if let (Some(ref smb_user), Some(ref smb_pwd)) = (
+                    &info.protocols.smb_username,
+                    &info.protocols.smb_password,
+                ) {
+                    self.sync_saved_smb_password(smb_user, smb_pwd);
+                }
                 self.sync_active_shares_into_cache();
                 (self.on_changed)();
                 return Ok(info);
@@ -1199,8 +1217,27 @@ impl DiskManager {
             )
             .await?;
 
+        let mut persisted_protocols = info.protocols.clone();
+        if persisted_protocols.smb_name.is_none() {
+            let existing_custom = self
+                .store
+                .get()
+                .custom_shares
+                .into_iter()
+                .find(|s| s.id == share_id);
+            persisted_protocols.smb_username = options.protocols.smb_username.or_else(|| {
+                existing_custom
+                    .as_ref()
+                    .and_then(|c| c.protocols.smb_username.clone())
+            });
+            persisted_protocols.smb_password = options.protocols.smb_password.or_else(|| {
+                existing_custom
+                    .as_ref()
+                    .and_then(|c| c.protocols.smb_password.clone())
+            });
+        }
         self.store.upsert_custom_share(SavedPathShare {
-            protocols: options.protocols,
+            protocols: persisted_protocols,
             id: share_id,
             name: display_name,
             root_path: clean_root,
@@ -1210,9 +1247,51 @@ impl DiskManager {
             password: options.password,
             auto_start: options.auto_share_on_mount,
         });
+        if let (Some(ref smb_user), Some(ref smb_pwd)) = (
+            &info.protocols.smb_username,
+            &info.protocols.smb_password,
+        ) {
+            self.sync_saved_smb_password(smb_user, smb_pwd);
+        }
         self.sync_active_shares_into_cache();
         (self.on_changed)();
         Ok(info)
+    }
+
+    fn sync_saved_smb_password(&self, smb_user: &str, smb_pwd: &str) {
+        let cfg = self.store.get();
+        for (disk_path, meta) in cfg.disk_meta {
+            if let Some(mut sc) = meta.share_config {
+                if sc
+                    .protocols
+                    .smb_username
+                    .as_deref()
+                    .is_some_and(|u| u.eq_ignore_ascii_case(smb_user))
+                    && sc.protocols.smb_password.as_deref() != Some(smb_pwd)
+                {
+                    sc.protocols.smb_password = Some(smb_pwd.to_string());
+                    self.store.update_disk_meta(
+                        &disk_path,
+                        DiskMetadataPatch {
+                            share_config: Some(sc),
+                            ..Default::default()
+                        },
+                    );
+                }
+            }
+        }
+        for mut item in cfg.custom_shares {
+            if item
+                .protocols
+                .smb_username
+                .as_deref()
+                .is_some_and(|u| u.eq_ignore_ascii_case(smb_user))
+                && item.protocols.smb_password.as_deref() != Some(smb_pwd)
+            {
+                item.protocols.smb_password = Some(smb_pwd.to_string());
+                self.store.upsert_custom_share(item);
+            }
+        }
     }
 
     pub async fn stop_share(&self, share_id: &str) -> Result<(), String> {
